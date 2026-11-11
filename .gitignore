@@ -1,0 +1,19 @@
+# ===== Unreal Engine generated directories =====
+/Binaries/
+/DerivedDataCache/
+/Intermediate/
+/Saved/
+/.vs/
+
+# ===== Generated solution / IDE files =====
+/*.sln
+/*.suo
+/*.VC.db
+/*.VC.opendb
+/*.opensdf
+/*.sdf
+
+# ===== OS files =====
+.DS_Store
+Thumbs.db
+desktop.ini
