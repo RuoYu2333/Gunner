@@ -13,6 +13,9 @@
 /*.opensdf
 /*.sdf
 
+# ===== Third-party raw assets (source package kept outside repo) =====
+/Content/ThirdParty/ImportedAssets/
+
 # ===== OS files =====
 .DS_Store
 Thumbs.db
