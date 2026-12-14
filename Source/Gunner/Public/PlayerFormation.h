@@ -69,6 +69,25 @@ protected:
     TArray<TObjectPtr<ASoldier>> Soldiers;
 
 public:
+    // Íæ¼ÒÑªÁ¿
+    UPROPERTY(EditAnywhere, BlueprintReadOnly,
+        Category = "Player")
+    float MaxHealth = 100.0f;
+
+    UPROPERTY(VisibleAnywhere, BlueprintReadOnly,
+        Category = "Player")
+    float Health = 100.0f;
+
+    UFUNCTION(BlueprintCallable, Category = "Player")
+    void ReceiveDamage(float Amount);
+
+    UFUNCTION(BlueprintPure, Category = "Player")
+    bool IsDefeated() const;
+
+    float GetHealth() const { return Health; }
+
+    float GetMaxHealth() const { return MaxHealth; }
+
     UFUNCTION(BlueprintCallable, Category = "Formation")
     void AddSoldier();
 

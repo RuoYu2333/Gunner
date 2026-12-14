@@ -1,11 +1,13 @@
 #include "PlayerFormation.h"
 #include "Soldier.h"
 #include "GunnerZombie.h"
+#include "GunnerGameMode.h"
 
 #include "Components/SceneComponent.h"
 #include "GameFramework/PlayerController.h"
 #include "Engine/World.h"
 #include "InputCoreTypes.h"
+#include "Kismet/GameplayStatics.h"
 #include "Misc/CommandLine.h"
 #include "UnrealClient.h"
 #include "Camera/CameraActor.h"
@@ -26,6 +28,8 @@ void APlayerFormation::BeginPlay()
 {
     Super::BeginPlay();
 
+    Health = MaxHealth;
+
     TargetX = GetActorLocation().X;
 
     for (int32 i = 0; i < InitialSoldierCount; ++i)
@@ -42,8 +46,11 @@ void APlayerFormation::BeginPlay()
         {
             const FVector Position(Lane * 320.0f, Origin.Y + 1150.0f + FMath::Abs(Lane) * 160.0f,
                 Origin.Z + AGunnerZombie::StandingHalfHeight);
-            GetWorld()->SpawnActor<AGunnerZombie>(
-                AGunnerZombie::StaticClass(), Position, FRotator(0.0f, 180.0f, 0.0f), SpawnParams);
+            if (AGunnerZombie* Zombie = GetWorld()->SpawnActor<AGunnerZombie>(
+                    AGunnerZombie::StaticClass(), Position, FRotator(0.0f, 180.0f, 0.0f), SpawnParams))
+            {
+                Zombie->SetFormation(this);
+            }
         }
         if (FParse::Param(FCommandLine::Get(), TEXT("GunnerCombatPreview")))
         {
@@ -93,6 +100,20 @@ void APlayerFormation::BeginPlay()
 void APlayerFormation::Tick(float DeltaTime)
 {
     Super::Tick(DeltaTime);
+
+    if (IsDefeated())
+    {
+        // 失败后不再响应拖拽，按 R 重开当前关卡
+        if (APlayerController* PC = GetWorld()->GetFirstPlayerController())
+        {
+            if (PC->IsInputKeyDown(EKeys::R))
+            {
+                const FString LevelName = UGameplayStatics::GetCurrentLevelName(this, true);
+                UGameplayStatics::OpenLevel(this, FName(*LevelName));
+            }
+        }
+        return;
+    }
 
     UpdatePointerInput();
 
@@ -254,4 +275,30 @@ void APlayerFormation::UpdatePointerInput()
         MinX,
         MaxX
     );
+}
+
+void APlayerFormation::ReceiveDamage(float Amount)
+{
+    if (IsDefeated() || Amount <= 0.0f)
+    {
+        return;
+    }
+
+    Health = FMath::Max(0.0f, Health - Amount);
+
+    if (!IsDefeated())
+    {
+        return;
+    }
+
+    if (AGunnerGameMode* GameMode =
+            GetWorld()->GetAuthGameMode<AGunnerGameMode>())
+    {
+        GameMode->NotifyPlayerDefeated();
+    }
+}
+
+bool APlayerFormation::IsDefeated() const
+{
+    return Health <= 0.0f;
 }

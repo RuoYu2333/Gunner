@@ -1,4 +1,5 @@
 #include "GunnerZombie.h"
+#include "PlayerFormation.h"
 
 #include "Animation/AnimSequence.h"
 #include "Components/CapsuleComponent.h"
@@ -81,7 +82,33 @@ void AGunnerZombie::Tick(float DeltaSeconds)
         return;
     }
 
-    AddActorWorldOffset(FVector(0.0f, -95.0f * DeltaSeconds, 0.0f), true);
+    APlayerFormation* Target = Formation.Get();
+    if (!IsValid(Target) || Target->IsDefeated())
+    {
+        // 目标已销毁或已失败时停止推进，避免继续吃伤害
+        return;
+    }
+
+    const float GapY = GetActorLocation().Y - Target->GetActorLocation().Y;
+    if (GapY <= StopDistanceY)
+    {
+        if (!bReached)
+        {
+            bReached = true;
+            Target->ReceiveDamage(ContactDamage);
+
+            // 自爆消失：Destroy 之后不能再访问任何成员
+            Destroy();
+        }
+        return;
+    }
+
+    AddActorWorldOffset(FVector(0.0f, -MoveSpeed * DeltaSeconds, 0.0f), true);
+}
+
+void AGunnerZombie::SetFormation(APlayerFormation* InFormation)
+{
+    Formation = InFormation;
 }
 
 void AGunnerZombie::ReceiveProjectileDamage(float Damage)
