@@ -6,6 +6,8 @@
 
 class USceneComponent;
 class ASoldier;
+class AGunnerZombie;
+
 
 UCLASS()
 class GUNNER_API APlayerFormation : public APawn
@@ -48,6 +50,10 @@ protected:
         Category = "Movement")
     float DragWorldWidth = 1400.0f;
 
+    // 生成哪种子类僵尸；留空则退化为 AGunnerZombie 基类
+    UPROPERTY(EditDefaultsOnly, BlueprintReadWrite, Category = "Spawn")
+    TSubclassOf<AGunnerZombie> ZombieClass;
+
     // 士兵蓝图类型
     UPROPERTY(EditAnywhere, BlueprintReadOnly,
         Category = "Formation")
@@ -87,6 +93,11 @@ public:
     float GetHealth() const { return Health; }
 
     float GetMaxHealth() const { return MaxHealth; }
+
+    // 验证用无敌开关：命令行 -GunnerInvincible 时开启，受击只记日志不扣血
+    UPROPERTY(EditAnywhere, BlueprintReadWrite,
+        Category = "Player")
+    bool bInvincible = false;
 
     UFUNCTION(BlueprintCallable, Category = "Formation")
     void AddSoldier();

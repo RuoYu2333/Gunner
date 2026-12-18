@@ -18,6 +18,11 @@ APlayerFormation* AGunnerHUD::ResolvePlayerFormation()
     Formation = Cast<APlayerFormation>(
         UGameplayStatics::GetActorOfClass(this, APlayerFormation::StaticClass()));
     CachedFormation = Formation;
+
+    UE_LOG(LogTemp, Warning, TEXT("[Gunner] HUD bound to %s Health=%.0f"),
+        Formation ? *Formation->GetName() : TEXT("null"),
+        Formation ? Formation->GetHealth() : -1.0f);
+
     return Formation;
 }
 

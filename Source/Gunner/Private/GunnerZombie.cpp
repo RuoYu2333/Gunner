@@ -4,6 +4,7 @@
 #include "Animation/AnimSequence.h"
 #include "Components/CapsuleComponent.h"
 #include "Components/SkeletalMeshComponent.h"
+#include "Components/StaticMeshComponent.h"
 #include "Engine/SkeletalMesh.h"
 #include "Materials/MaterialInterface.h"
 #include "UObject/ConstructorHelpers.h"
@@ -55,6 +56,25 @@ AGunnerZombie::AGunnerZombie()
     WalkAnimation = Walk.Object;
     HitAnimation = Hit.Object;
     DeathAnimation = Death.Object;
+
+    if (!ZombieMesh.Succeeded())
+    {
+        UE_LOG(LogTemp, Error,
+            TEXT("[Gunner] Skel_Zombie failed to load, falling back to debug cube"));
+    }
+
+    // 网格缺失时挂一个可见占位体，保证行走过程肉眼可验证
+    static const ConstructorHelpers::FObjectFinder<UStaticMesh> DebugCube(
+        TEXT("/Engine/BasicShapes/Cube.Cube"));
+    if (!ZombieMesh.Succeeded() && DebugCube.Succeeded())
+    {
+        DebugMesh = CreateDefaultSubobject<UStaticMeshComponent>(TEXT("DebugMesh"));
+        DebugMesh->SetupAttachment(Capsule);
+        DebugMesh->SetStaticMesh(DebugCube.Object);
+        DebugMesh->SetCollisionEnabled(ECollisionEnabled::NoCollision);
+        // 100cm 立方体缩放到胶囊尺寸，便于看清朝向与位置
+        DebugMesh->SetRelativeScale3D(FVector(1.44f, 1.44f, 2.64f));
+    }
 }
 
 void AGunnerZombie::BeginPlay()
@@ -66,11 +86,25 @@ void AGunnerZombie::BeginPlay()
         Mesh->PlayAnimation(WalkAnimation, true);
     }
     SetLifeSpan(25.0f);
+
+    UE_LOG(LogTemp, Warning,
+        TEXT("[Gunner] Zombie %s spawned Y=%.0f mesh=%s formation=%s"),
+        *GetName(),
+        GetActorLocation().Y,
+        Mesh->GetSkeletalMeshAsset() ? TEXT("ok") : TEXT("null"),
+        Formation.IsValid() ? TEXT("ok") : TEXT("null"));
 }
 
 void AGunnerZombie::Tick(float DeltaSeconds)
 {
     Super::Tick(DeltaSeconds);
+
+    LogAccumulator += DeltaSeconds;
+    const bool bLogTick = LogAccumulator >= 2.0f;
+    if (bLogTick)
+    {
+        LogAccumulator = 0.0f;
+    }
 
     if (HitTimeRemaining > 0.0f)
     {
@@ -86,15 +120,34 @@ void AGunnerZombie::Tick(float DeltaSeconds)
     if (!IsValid(Target) || Target->IsDefeated())
     {
         // 目标已销毁或已失败时停止推进，避免继续吃伤害
+        if (bLogTick)
+        {
+            UE_LOG(LogTemp, Warning,
+                TEXT("[Gunner] Zombie %s stalled target=%s defeated=%d Y=%.0f"),
+                *GetName(),
+                IsValid(Target) ? *Target->GetName() : TEXT("null"),
+                (IsValid(Target) && Target->IsDefeated()) ? 1 : 0,
+                GetActorLocation().Y);
+        }
         return;
     }
 
     const float GapY = GetActorLocation().Y - Target->GetActorLocation().Y;
+
+    if (bLogTick)
+    {
+        UE_LOG(LogTemp, Warning, TEXT("[Gunner] Zombie %s Y=%.0f GapY=%.0f"),
+            *GetName(), GetActorLocation().Y, GapY);
+    }
+
     if (GapY <= StopDistanceY)
     {
         if (!bReached)
         {
             bReached = true;
+            UE_LOG(LogTemp, Warning,
+                TEXT("[Gunner] Zombie %s contact GapY=%.0f damage=%.0f"),
+                *GetName(), GapY, ContactDamage);
             Target->ReceiveDamage(ContactDamage);
 
             // 自爆消失：Destroy 之后不能再访问任何成员
@@ -109,6 +162,10 @@ void AGunnerZombie::Tick(float DeltaSeconds)
 void AGunnerZombie::SetFormation(APlayerFormation* InFormation)
 {
     Formation = InFormation;
+
+    UE_LOG(LogTemp, Warning, TEXT("[Gunner] Zombie %s bound to %s"),
+        *GetName(),
+        InFormation ? *InFormation->GetName() : TEXT("null"));
 }
 
 void AGunnerZombie::ReceiveProjectileDamage(float Damage)

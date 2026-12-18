@@ -6,6 +6,7 @@
 
 class UCapsuleComponent;
 class USkeletalMeshComponent;
+class UStaticMeshComponent;
 class UAnimSequence;
 class APlayerFormation;
 
@@ -23,10 +24,27 @@ public:
 
     // 由生成方注入编队引用，用于到达判定与接触伤害
     void SetFormation(APlayerFormation* InFormation);
+    UFUNCTION(BlueprintCallable, Category = "Zombie|Move")
+    void SetMoveSpeed(float NewSpeed) { MoveSpeed = FMath::Max(0.0f, NewSpeed); }
+
+    UFUNCTION(BlueprintPure, Category = "Zombie|Move")
+    float GetMoveSpeed() const { return MoveSpeed; }
 
 protected:
     virtual void BeginPlay() override;
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Zombie|Move",
+        meta = (ClampMin = "0.0", UIMin = "0.0", UIMax = "600.0"))
+    float MoveSpeed = 95.0f;
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Zombie|Move",
+        meta = (ClampMin = "0.0", UIMin = "0.0", UIMax = "600.0"))
+    float StopDistanceY = 200.0f;
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Zombie|Combat",
+        meta = (ClampMin = "0.0"))
+    float ContactDamage = 40.0f;
 
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Zombie|Combat",
+        meta = (ClampMin = "1.0"))
+    float Health = 30.0f;
 private:
     UPROPERTY()
     TObjectPtr<UCapsuleComponent> Capsule;
@@ -43,23 +61,15 @@ private:
     UPROPERTY()
     TObjectPtr<UAnimSequence> DeathAnimation;
 
-    // 推进速度（cm/s），默认值与旧硬编码 95 保持一致
-    UPROPERTY(EditAnywhere, Category = "Zombie|Move")
-    float MoveSpeed = 95.0f;
+    // 网格加载失败时的可见占位体，仅用于验证行走
+    UPROPERTY()
+    TObjectPtr<UStaticMeshComponent> DebugMesh;
 
-    // 与编队的纵向距离小于该值视为接触
-    UPROPERTY(EditAnywhere, Category = "Zombie|Move")
-    float StopDistanceY = 200.0f;
+    float LogAccumulator = 0.0f;
 
-    // 接触时对编队造成的伤害
-    UPROPERTY(EditAnywhere, Category = "Zombie|Combat")
-    float ContactDamage = 20.0f;
 
-    // 弱引用：编队被销毁后自动失效，避免悬挂指针
     TWeakObjectPtr<APlayerFormation> Formation;
 
     bool bReached = false;
-
-    float Health = 30.0f;
     float HitTimeRemaining = 0.0f;
 };

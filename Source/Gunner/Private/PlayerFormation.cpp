@@ -30,6 +30,12 @@ void APlayerFormation::BeginPlay()
 
     Health = MaxHealth;
 
+    bInvincible = FParse::Param(FCommandLine::Get(), TEXT("GunnerInvincible"));
+
+    UE_LOG(LogTemp, Warning,
+        TEXT("[Gunner] Formation %s BeginPlay Health=%.0f Location=%s invincible=%d"),
+        *GetName(), Health, *GetActorLocation().ToCompactString(), bInvincible ? 1 : 0);
+
     TargetX = GetActorLocation().X;
 
     for (int32 i = 0; i < InitialSoldierCount; ++i)
@@ -46,8 +52,13 @@ void APlayerFormation::BeginPlay()
         {
             const FVector Position(Lane * 320.0f, Origin.Y + 1150.0f + FMath::Abs(Lane) * 160.0f,
                 Origin.Z + AGunnerZombie::StandingHalfHeight);
+            // 蓝图里配置了 ZombieClass 就生成蓝图子类，未配置则退回 C++ 基类
+            const TSubclassOf<AGunnerZombie> ClassToSpawn = ZombieClass.Get()
+                ? ZombieClass
+                : TSubclassOf<AGunnerZombie>(AGunnerZombie::StaticClass());
+
             if (AGunnerZombie* Zombie = GetWorld()->SpawnActor<AGunnerZombie>(
-                    AGunnerZombie::StaticClass(), Position, FRotator(0.0f, 180.0f, 0.0f), SpawnParams))
+                    ClassToSpawn, Position, FRotator(0.0f, 180.0f, 0.0f), SpawnParams))
             {
                 Zombie->SetFormation(this);
             }
@@ -92,6 +103,55 @@ void APlayerFormation::BeginPlay()
                     FScreenshotRequest::RequestScreenshot(
                         FString::Printf(TEXT("Gunner_motion_%02d"), Frame), false, false);
                 }, 0.5f + Frame * 0.1f, false);
+            }
+        }
+
+        // 血量闭环验证模式：侧后方机位，同时拍到编队与来敌，跑完自动退出
+        if (FParse::Param(FCommandLine::Get(), TEXT("GunnerHudPreview")))
+        {
+            FTimerHandle PreviewCamera;
+            GetWorldTimerManager().SetTimer(PreviewCamera, [this, Origin]()
+            {
+                APlayerController* Controller = GetWorld()->GetFirstPlayerController();
+                if (!Controller)
+                {
+                    return;
+                }
+
+                const FVector CameraPosition =
+                    Origin + FVector(0.0f, -650.0f, 520.0f);
+                const FVector CameraFocus =
+                    Origin + FVector(0.0f, 700.0f, 60.0f);
+
+                ACameraActor* PreviewActor = GetWorld()->SpawnActor<ACameraActor>(
+                    CameraPosition,
+                    (CameraFocus - CameraPosition).Rotation());
+                if (PreviewActor)
+                {
+                    Controller->SetViewTarget(PreviewActor);
+                }
+            }, 1.0f, false);
+
+            // 3.0s 满血 / 9.0s 僵尸逼近 / 10.8s 首次撞击 / 12.0s 归零 / 14.0s 结算
+            static const float HudCaptureTimes[] = { 3.0f, 9.0f, 10.8f, 12.0f, 14.0f };
+            for (int32 Index = 0; Index < UE_ARRAY_COUNT(HudCaptureTimes); ++Index)
+            {
+                FTimerHandle HudFrame;
+                GetWorldTimerManager().SetTimer(HudFrame, [Index]()
+                {
+                    FScreenshotRequest::RequestScreenshot(
+                        FString::Printf(TEXT("Gunner_hud_%02d"), Index), true, true);
+                }, HudCaptureTimes[Index], false);
+            }
+
+            // 只在命令行独立运行时自动退出，避免在编辑器里把编辑器关掉
+            if (!GIsEditor)
+            {
+                FTimerHandle QuitTimer;
+                GetWorldTimerManager().SetTimer(QuitTimer, []()
+                {
+                    FPlatformMisc::RequestExit(true);
+                }, 17.0f, false);
             }
         }
     }
@@ -284,7 +344,17 @@ void APlayerFormation::ReceiveDamage(float Amount)
         return;
     }
 
+    if (bInvincible)
+    {
+        UE_LOG(LogTemp, Warning,
+            TEXT("[Gunner] Invincible: ignore %.0f damage"), Amount);
+        return;
+    }
+
     Health = FMath::Max(0.0f, Health - Amount);
+
+    UE_LOG(LogTemp, Warning, TEXT("[Gunner] %s took %.0f damage -> Health %.0f"),
+        *GetName(), Amount, Health);
 
     if (!IsDefeated())
     {
