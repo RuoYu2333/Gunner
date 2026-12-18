@@ -113,7 +113,12 @@ void AGunnerZombie::Tick(float DeltaSeconds)
         {
             Mesh->PlayAnimation(WalkAnimation, true);
         }
-        return;
+        // 注意：受击动画期间不再停步，移动速度统一由减速倍率控制
+    }
+
+    if (SlowTimeRemaining > 0.0f)
+    {
+        SlowTimeRemaining = FMath::Max(0.0f, SlowTimeRemaining - DeltaSeconds);
     }
 
     APlayerFormation* Target = Formation.Get();
@@ -156,7 +161,56 @@ void AGunnerZombie::Tick(float DeltaSeconds)
         return;
     }
 
-    AddActorWorldOffset(FVector(0.0f, -MoveSpeed * DeltaSeconds, 0.0f), true);
+    AddActorWorldOffset(FVector(0.0f, -GetCurrentMoveSpeed() * DeltaSeconds, 0.0f), true);
+}
+
+void AGunnerZombie::ApplyStatMultipliers(
+    float HealthMultiplier, float MoveSpeedMultiplier, float ContactDamageMultiplier)
+{
+    // 倍率下限保护：避免 0 或负数把血量/速度打到非法值
+    Health = FMath::Max(1.0f, Health * FMath::Max(0.01f, HealthMultiplier));
+    MoveSpeed = FMath::Max(0.0f, MoveSpeed * FMath::Max(0.0f, MoveSpeedMultiplier));
+    ContactDamage = FMath::Max(0.0f, ContactDamage * FMath::Max(0.0f, ContactDamageMultiplier));
+}
+
+void AGunnerZombie::ApplySlow(float SpeedMultiplier, float Duration)
+{
+    if (Duration <= 0.0f)
+    {
+        return;
+    }
+
+    const float ClampedMultiplier = FMath::Clamp(SpeedMultiplier, 0.0f, 1.0f);
+    if (ClampedMultiplier >= 1.0f)
+    {
+        return;
+    }
+
+    if (SlowTimeRemaining > 0.0f)
+    {
+        // 已有减速在生效：取更慢的倍率与更长的剩余时间，避免弱减速覆盖强减速
+        ActiveSlowMultiplier = FMath::Min(ActiveSlowMultiplier, ClampedMultiplier);
+        SlowTimeRemaining = FMath::Max(SlowTimeRemaining, Duration);
+    }
+    else
+    {
+        ActiveSlowMultiplier = ClampedMultiplier;
+        SlowTimeRemaining = Duration;
+    }
+}
+
+void AGunnerZombie::ClearSlow()
+{
+    SlowTimeRemaining = 0.0f;
+    ActiveSlowMultiplier = 1.0f;
+}
+
+float AGunnerZombie::GetCurrentMoveSpeed() const
+{
+    const float SpeedScale = SlowTimeRemaining > 0.0f
+        ? FMath::Clamp(ActiveSlowMultiplier, 0.0f, 1.0f)
+        : 1.0f;
+    return MoveSpeed * SpeedScale;
 }
 
 void AGunnerZombie::SetFormation(APlayerFormation* InFormation)
@@ -188,6 +242,9 @@ void AGunnerZombie::ReceiveProjectileDamage(float Damage)
         SetLifeSpan(DeathAnimation ? DeathAnimation->GetPlayLength() + 0.4f : 0.4f);
         return;
     }
+
+    // 受击减速：按蓝图配置刷新减速（倍率 >=1 或时长 <=0 时无效果）
+    ApplySlow(HitSlowSpeedMultiplier, HitSlowDuration);
 
     if (HitAnimation)
     {

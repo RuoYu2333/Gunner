@@ -1,5 +1,6 @@
 #include "GunnerHUD.h"
 
+#include "GunnerSpawner.h"
 #include "PlayerFormation.h"
 
 #include "Engine/Canvas.h"
@@ -24,6 +25,20 @@ APlayerFormation* AGunnerHUD::ResolvePlayerFormation()
         Formation ? Formation->GetHealth() : -1.0f);
 
     return Formation;
+}
+
+AGunnerSpawner* AGunnerHUD::ResolveSpawner()
+{
+    AGunnerSpawner* Spawner = CachedSpawner.Get();
+    if (IsValid(Spawner))
+    {
+        return Spawner;
+    }
+
+    Spawner = Cast<AGunnerSpawner>(
+        UGameplayStatics::GetActorOfClass(this, AGunnerSpawner::StaticClass()));
+    CachedSpawner = Spawner;
+    return Spawner;
 }
 
 void AGunnerHUD::DrawHUD()
@@ -68,6 +83,33 @@ void AGunnerHUD::DrawHUD()
 
         DrawText(HealthText, FLinearColor::White,
             BarX, BarY + BarHeight + 8.0f, Font, 1.1f);
+    }
+
+    // 波次与存活僵尸数（左上角）
+    if (AGunnerSpawner* Spawner = ResolveSpawner())
+    {
+        const int32 WaveCount = Spawner->GetWaveCount();
+        if (WaveCount > 0 && Font)
+        {
+            FString WaveText;
+            if (Spawner->IsSpawning())
+            {
+                WaveText = FString::Printf(
+                    TEXT("WAVE %d / %d    ALIVE %d"),
+                    Spawner->GetCurrentWaveIndex() + 1,
+                    WaveCount,
+                    Spawner->GetAliveZombieCount());
+            }
+            else if (Spawner->GetCurrentWaveIndex() >= 0)
+            {
+                WaveText = TEXT("ALL WAVES CLEARED");
+            }
+
+            if (!WaveText.IsEmpty())
+            {
+                DrawText(WaveText, FLinearColor::White, 24.0f, 24.0f, Font, 1.1f);
+            }
+        }
     }
 
     if (!Formation->IsDefeated())

@@ -2,7 +2,10 @@
 #include "Soldier.h"
 #include "GunnerZombie.h"
 #include "GunnerGameMode.h"
+#include "GunnerAttributeSet.h"
+#include "GunnerGameplayEffects.h"
 
+#include "AbilitySystemComponent.h"
 #include "Components/SceneComponent.h"
 #include "GameFramework/PlayerController.h"
 #include "Engine/World.h"
@@ -16,6 +19,9 @@ APlayerFormation::APlayerFormation()
 {
     PrimaryActorTick.bCanEverTick = true;
 
+    AbilitySystemComponent = CreateDefaultSubobject<UAbilitySystemComponent>(TEXT("AbilitySystemComponent"));
+    AttributeSet = CreateDefaultSubobject<UGunnerAttributeSet>(TEXT("AttributeSet"));
+
     SceneRoot =
         CreateDefaultSubobject<USceneComponent>(
             TEXT("SceneRoot")
@@ -24,17 +30,42 @@ APlayerFormation::APlayerFormation()
     RootComponent = SceneRoot;
 }
 
+void APlayerFormation::PostInitializeComponents()
+{
+    Super::PostInitializeComponents();
+
+    if (AbilitySystemComponent)
+    {
+        // 单机项目直接把 Owner/Avatar 都设为编队自身；联机时应把 ASC 迁到 PlayerState
+        AbilitySystemComponent->InitAbilityActorInfo(this, this);
+        if (AttributeSet)
+        {
+            AbilitySystemComponent->AddAttributeSetSubobject(AttributeSet.Get());
+        }
+    }
+}
+
+UAbilitySystemComponent* APlayerFormation::GetAbilitySystemComponent() const
+{
+    return AbilitySystemComponent;
+}
+
 void APlayerFormation::BeginPlay()
 {
     Super::BeginPlay();
 
-    Health = MaxHealth;
+    // 把编辑器/蓝图里配的初始血量写入 GAS 属性集（之后的增减都走 GameplayEffect）
+    if (AttributeSet)
+    {
+        AttributeSet->InitMaxHealth(FMath::Max(1.0f, MaxHealth));
+        AttributeSet->InitHealth(FMath::Max(1.0f, MaxHealth));
+    }
 
     bInvincible = FParse::Param(FCommandLine::Get(), TEXT("GunnerInvincible"));
 
     UE_LOG(LogTemp, Warning,
         TEXT("[Gunner] Formation %s BeginPlay Health=%.0f Location=%s invincible=%d"),
-        *GetName(), Health, *GetActorLocation().ToCompactString(), bInvincible ? 1 : 0);
+        *GetName(), GetHealth(), *GetActorLocation().ToCompactString(), bInvincible ? 1 : 0);
 
     TargetX = GetActorLocation().X;
 
@@ -43,116 +74,98 @@ void APlayerFormation::BeginPlay()
         AddSoldier();
     }
 
-    if (GetWorld()->GetMapName().EndsWith(TEXT("L_GunnerWorld")))
+    // 僵尸生成已迁移到 AGunnerSpawner（AGunnerGameMode 会自动创建，或复用关卡里摆放的实例）
+    const FVector Origin = GetActorLocation();
+
+    if (FParse::Param(FCommandLine::Get(), TEXT("GunnerCombatPreview")))
     {
-        FActorSpawnParameters SpawnParams;
-        SpawnParams.SpawnCollisionHandlingOverride = ESpawnActorCollisionHandlingMethod::AlwaysSpawn;
-        const FVector Origin = GetActorLocation();
-        for (int32 Lane = -1; Lane <= 1; ++Lane)
+        FTimerHandle FiringFrame;
+        GetWorldTimerManager().SetTimer(FiringFrame, []()
         {
-            const FVector Position(Lane * 320.0f, Origin.Y + 1150.0f + FMath::Abs(Lane) * 160.0f,
-                Origin.Z + AGunnerZombie::StandingHalfHeight);
-            // 蓝图里配置了 ZombieClass 就生成蓝图子类，未配置则退回 C++ 基类
-            const TSubclassOf<AGunnerZombie> ClassToSpawn = ZombieClass.Get()
-                ? ZombieClass
-                : TSubclassOf<AGunnerZombie>(AGunnerZombie::StaticClass());
-
-            if (AGunnerZombie* Zombie = GetWorld()->SpawnActor<AGunnerZombie>(
-                    ClassToSpawn, Position, FRotator(0.0f, 180.0f, 0.0f), SpawnParams))
+            FScreenshotRequest::RequestScreenshot(TEXT("Gunner_firing"), false, false);
+        }, 0.38f, false);
+        FTimerHandle Closeup;
+        GetWorldTimerManager().SetTimer(Closeup, [this, Origin]()
+        {
+            if (APlayerController* Controller = GetWorld()->GetFirstPlayerController())
             {
-                Zombie->SetFormation(this);
+                const FVector Position(0.0f, Origin.Y + 440.0f, Origin.Z + 615.0f);
+                const FVector Focus(0.0f, Origin.Y + 1100.0f, Origin.Z + 55.0f);
+                ACameraActor* Camera = GetWorld()->SpawnActor<ACameraActor>(
+                    Position, (Focus - Position).Rotation());
+                if (Camera)
+                {
+                    Controller->SetViewTarget(Camera);
+                }
             }
+        }, 0.45f, false);
+        FTimerHandle CloseupFrame;
+        GetWorldTimerManager().SetTimer(CloseupFrame, []()
+        {
+            FScreenshotRequest::RequestScreenshot(TEXT("Gunner_closeup"), false, false);
+        }, 0.95f, false);
+        FTimerHandle DeathFrame;
+        GetWorldTimerManager().SetTimer(DeathFrame, []()
+        {
+            FScreenshotRequest::RequestScreenshot(TEXT("Gunner_hit"), false, false);
+        }, 1.65f, false);
+        for (int32 Frame = 0; Frame < 15; ++Frame)
+        {
+            FTimerHandle PreviewFrame;
+            GetWorldTimerManager().SetTimer(PreviewFrame, [Frame]()
+            {
+                FScreenshotRequest::RequestScreenshot(
+                    FString::Printf(TEXT("Gunner_motion_%02d"), Frame), false, false);
+            }, 0.5f + Frame * 0.1f, false);
         }
-        if (FParse::Param(FCommandLine::Get(), TEXT("GunnerCombatPreview")))
+    }
+
+    // 血量闭环验证模式：侧后方机位，同时拍到编队与来敌，跑完自动退出
+    if (FParse::Param(FCommandLine::Get(), TEXT("GunnerHudPreview")))
+    {
+        FTimerHandle PreviewCamera;
+        GetWorldTimerManager().SetTimer(PreviewCamera, [this, Origin]()
         {
-            FTimerHandle FiringFrame;
-            GetWorldTimerManager().SetTimer(FiringFrame, []()
+            APlayerController* Controller = GetWorld()->GetFirstPlayerController();
+            if (!Controller)
             {
-                FScreenshotRequest::RequestScreenshot(TEXT("Gunner_firing"), false, false);
-            }, 0.38f, false);
-            FTimerHandle Closeup;
-            GetWorldTimerManager().SetTimer(Closeup, [this, Origin]()
-            {
-                if (APlayerController* Controller = GetWorld()->GetFirstPlayerController())
-                {
-                    const FVector Position(0.0f, Origin.Y + 440.0f, Origin.Z + 615.0f);
-                    const FVector Focus(0.0f, Origin.Y + 1100.0f, Origin.Z + 55.0f);
-                    ACameraActor* Camera = GetWorld()->SpawnActor<ACameraActor>(
-                        Position, (Focus - Position).Rotation());
-                    if (Camera)
-                    {
-                        Controller->SetViewTarget(Camera);
-                    }
-                }
-            }, 0.45f, false);
-            FTimerHandle CloseupFrame;
-            GetWorldTimerManager().SetTimer(CloseupFrame, []()
-            {
-                FScreenshotRequest::RequestScreenshot(TEXT("Gunner_closeup"), false, false);
-            }, 0.95f, false);
-            FTimerHandle DeathFrame;
-            GetWorldTimerManager().SetTimer(DeathFrame, []()
-            {
-                FScreenshotRequest::RequestScreenshot(TEXT("Gunner_hit"), false, false);
-            }, 1.65f, false);
-            for (int32 Frame = 0; Frame < 15; ++Frame)
-            {
-                FTimerHandle PreviewFrame;
-                GetWorldTimerManager().SetTimer(PreviewFrame, [Frame]()
-                {
-                    FScreenshotRequest::RequestScreenshot(
-                        FString::Printf(TEXT("Gunner_motion_%02d"), Frame), false, false);
-                }, 0.5f + Frame * 0.1f, false);
+                return;
             }
+
+            const FVector CameraPosition =
+                Origin + FVector(0.0f, -650.0f, 520.0f);
+            const FVector CameraFocus =
+                Origin + FVector(0.0f, 700.0f, 60.0f);
+
+            ACameraActor* PreviewActor = GetWorld()->SpawnActor<ACameraActor>(
+                CameraPosition,
+                (CameraFocus - CameraPosition).Rotation());
+            if (PreviewActor)
+            {
+                Controller->SetViewTarget(PreviewActor);
+            }
+        }, 1.0f, false);
+
+        // 3.0s 满血 / 9.0s 僵尸逼近 / 10.8s 首次撞击 / 12.0s 归零 / 14.0s 结算
+        static const float HudCaptureTimes[] = { 3.0f, 9.0f, 10.8f, 12.0f, 14.0f };
+        for (int32 Index = 0; Index < UE_ARRAY_COUNT(HudCaptureTimes); ++Index)
+        {
+            FTimerHandle HudFrame;
+            GetWorldTimerManager().SetTimer(HudFrame, [Index]()
+            {
+                FScreenshotRequest::RequestScreenshot(
+                    FString::Printf(TEXT("Gunner_hud_%02d"), Index), true, true);
+            }, HudCaptureTimes[Index], false);
         }
 
-        // 血量闭环验证模式：侧后方机位，同时拍到编队与来敌，跑完自动退出
-        if (FParse::Param(FCommandLine::Get(), TEXT("GunnerHudPreview")))
+        // 只在命令行独立运行时自动退出，避免在编辑器里把编辑器关掉
+        if (!GIsEditor)
         {
-            FTimerHandle PreviewCamera;
-            GetWorldTimerManager().SetTimer(PreviewCamera, [this, Origin]()
+            FTimerHandle QuitTimer;
+            GetWorldTimerManager().SetTimer(QuitTimer, []()
             {
-                APlayerController* Controller = GetWorld()->GetFirstPlayerController();
-                if (!Controller)
-                {
-                    return;
-                }
-
-                const FVector CameraPosition =
-                    Origin + FVector(0.0f, -650.0f, 520.0f);
-                const FVector CameraFocus =
-                    Origin + FVector(0.0f, 700.0f, 60.0f);
-
-                ACameraActor* PreviewActor = GetWorld()->SpawnActor<ACameraActor>(
-                    CameraPosition,
-                    (CameraFocus - CameraPosition).Rotation());
-                if (PreviewActor)
-                {
-                    Controller->SetViewTarget(PreviewActor);
-                }
-            }, 1.0f, false);
-
-            // 3.0s 满血 / 9.0s 僵尸逼近 / 10.8s 首次撞击 / 12.0s 归零 / 14.0s 结算
-            static const float HudCaptureTimes[] = { 3.0f, 9.0f, 10.8f, 12.0f, 14.0f };
-            for (int32 Index = 0; Index < UE_ARRAY_COUNT(HudCaptureTimes); ++Index)
-            {
-                FTimerHandle HudFrame;
-                GetWorldTimerManager().SetTimer(HudFrame, [Index]()
-                {
-                    FScreenshotRequest::RequestScreenshot(
-                        FString::Printf(TEXT("Gunner_hud_%02d"), Index), true, true);
-                }, HudCaptureTimes[Index], false);
-            }
-
-            // 只在命令行独立运行时自动退出，避免在编辑器里把编辑器关掉
-            if (!GIsEditor)
-            {
-                FTimerHandle QuitTimer;
-                GetWorldTimerManager().SetTimer(QuitTimer, []()
-                {
-                    FPlatformMisc::RequestExit(true);
-                }, 17.0f, false);
-            }
+                FPlatformMisc::RequestExit(true);
+            }, 17.0f, false);
         }
     }
 }
@@ -351,10 +364,10 @@ void APlayerFormation::ReceiveDamage(float Amount)
         return;
     }
 
-    Health = FMath::Max(0.0f, Health - Amount);
+    ApplyHealthDelta(-Amount);
 
     UE_LOG(LogTemp, Warning, TEXT("[Gunner] %s took %.0f damage -> Health %.0f"),
-        *GetName(), Amount, Health);
+        *GetName(), Amount, GetHealth());
 
     if (!IsDefeated())
     {
@@ -368,7 +381,49 @@ void APlayerFormation::ReceiveDamage(float Amount)
     }
 }
 
+void APlayerFormation::Heal(float Amount)
+{
+    if (IsDefeated() || Amount <= 0.0f)
+    {
+        return;
+    }
+
+    ApplyHealthDelta(Amount);
+}
+
+void APlayerFormation::ApplyHealthDelta(float Delta)
+{
+    if (FMath::IsNearlyZero(Delta) || !AbilitySystemComponent || !AttributeSet)
+    {
+        return;
+    }
+
+    FGameplayEffectContextHandle Context = AbilitySystemComponent->MakeEffectContext();
+    FGameplayEffectSpecHandle SpecHandle = AbilitySystemComponent->MakeOutgoingSpec(
+        UGunnerHealthDeltaGameplayEffect::StaticClass(), 1.0f, Context);
+
+    if (!SpecHandle.IsValid() || !SpecHandle.Data.IsValid())
+    {
+        UE_LOG(LogTemp, Error, TEXT("[Gunner] %s failed to create HealthDelta spec"), *GetName());
+        return;
+    }
+
+    SpecHandle.Data->SetSetByCallerMagnitude(
+        UGunnerHealthDeltaGameplayEffect::HealthDeltaDataName, Delta);
+    AbilitySystemComponent->ApplyGameplayEffectSpecToSelf(*SpecHandle.Data.Get());
+}
+
 bool APlayerFormation::IsDefeated() const
 {
-    return Health <= 0.0f;
+    return GetHealth() <= 0.0f;
+}
+
+float APlayerFormation::GetHealth() const
+{
+    return AttributeSet ? AttributeSet->GetHealth() : 0.0f;
+}
+
+float APlayerFormation::GetMaxHealth() const
+{
+    return AttributeSet ? AttributeSet->GetMaxHealth() : FMath::Max(1.0f, MaxHealth);
 }
