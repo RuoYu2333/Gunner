@@ -15,9 +15,6 @@
 
 # ===== Untracked content assets (source packages kept outside repo) =====
 /Content/ThirdParty/ImportedAssets/
-/Content/Enemies/
-/Content/Player/
-/Content/Weapon/
 
 # ===== OS files =====
 .DS_Store
