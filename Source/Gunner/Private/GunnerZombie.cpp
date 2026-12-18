@@ -1,4 +1,5 @@
 #include "GunnerZombie.h"
+#include "GunnerGameMode.h"
 #include "PlayerFormation.h"
 
 #include "Animation/AnimSequence.h"
@@ -6,6 +7,8 @@
 #include "Components/SkeletalMeshComponent.h"
 #include "Components/StaticMeshComponent.h"
 #include "Engine/SkeletalMesh.h"
+#include "Engine/World.h"
+#include "EngineUtils.h"
 #include "Materials/MaterialInterface.h"
 #include "UObject/ConstructorHelpers.h"
 
@@ -14,7 +17,7 @@ AGunnerZombie::AGunnerZombie()
     PrimaryActorTick.bCanEverTick = true;
     Capsule = CreateDefaultSubobject<UCapsuleComponent>(TEXT("Hurtbox"));
     SetRootComponent(Capsule);
-    Capsule->InitCapsuleSize(72.0f, StandingHalfHeight);
+    Capsule->InitCapsuleSize(BaseCapsuleRadius, StandingHalfHeight);
     Capsule->SetCollisionEnabled(ECollisionEnabled::QueryOnly);
     Capsule->SetCollisionObjectType(ECC_Pawn);
     Capsule->SetCollisionResponseToAllChannels(ECR_Ignore);
@@ -25,6 +28,8 @@ AGunnerZombie::AGunnerZombie()
     Mesh->SetupAttachment(Capsule);
     Mesh->SetRelativeLocation(FVector(0.0f, 0.0f, -StandingHalfHeight));
     Mesh->SetCollisionEnabled(ECollisionEnabled::NoCollision);
+
+    // 类默认外观 = Basic 档（Zombie_Basic 网格 + 行走/受击/死亡动画 + 共享图集材质）
     static const ConstructorHelpers::FObjectFinder<USkeletalMesh> ZombieMesh(
         TEXT("/Game/Enemies/Zombie/Skel_Zombie.Skel_Zombie"));
     static const ConstructorHelpers::FObjectFinder<UAnimSequence> Walk(
@@ -35,29 +40,17 @@ AGunnerZombie::AGunnerZombie()
         TEXT("/Game/Enemies/Zombie/Anim_Death.Anim_Death"));
     static const ConstructorHelpers::FObjectFinder<UMaterialInterface> ColorMaterial(
         TEXT("/Game/Enemies/Zombie/M_ZombieColor.M_ZombieColor"));
-    Mesh->SetSkeletalMesh(ZombieMesh.Object);
-    if (ColorMaterial.Succeeded())
-    {
-        for (int32 Index = 0; Index < Mesh->GetNumMaterials(); ++Index)
-        {
-            Mesh->SetMaterial(Index, ColorMaterial.Object);
-        }
-    }
-    if (const USkeletalMesh* SkeletalMesh = Mesh->GetSkeletalMeshAsset())
-    {
-        const FBoxSphereBounds Bounds = SkeletalMesh->GetImportedBounds();
-        if (Bounds.BoxExtent.Z > UE_SMALL_NUMBER)
-        {
-            const float Scale = StandingHalfHeight / Bounds.BoxExtent.Z;
-            Mesh->SetRelativeScale3D(FVector(Scale));
-            Mesh->SetRelativeLocation(FVector(0.0f, 0.0f, -Bounds.Origin.Z * Scale));
-        }
-    }
+
     WalkAnimation = Walk.Object;
     HitAnimation = Hit.Object;
     DeathAnimation = Death.Object;
+    MeshColorMaterial = ColorMaterial.Object;
 
-    if (!ZombieMesh.Succeeded())
+    if (ZombieMesh.Succeeded())
+    {
+        SetupMeshVisual(ZombieMesh.Object, StandingHalfHeight);
+    }
+    else
     {
         UE_LOG(LogTemp, Error,
             TEXT("[Gunner] Skel_Zombie failed to load, falling back to debug cube"));
@@ -77,6 +70,79 @@ AGunnerZombie::AGunnerZombie()
     }
 }
 
+void AGunnerZombie::SetupMeshVisual(USkeletalMesh* NewMesh, float HalfHeight)
+{
+    if (!Mesh)
+    {
+        return;
+    }
+
+    if (NewMesh)
+    {
+        Mesh->SetSkeletalMesh(NewMesh);
+    }
+
+    // 整套素材共用 Zombie_Atlas 图集，不同网格统一套同一个共享材质，不依赖各网格自带材质
+    if (MeshColorMaterial)
+    {
+        for (int32 Index = 0; Index < Mesh->GetNumMaterials(); ++Index)
+        {
+            Mesh->SetMaterial(Index, MeshColorMaterial);
+        }
+    }
+
+    // 按目标胶囊高度自适应缩放网格，并把脚底对齐到胶囊底部
+    if (const USkeletalMesh* SkeletalMesh = Mesh->GetSkeletalMeshAsset())
+    {
+        const FBoxSphereBounds Bounds = SkeletalMesh->GetImportedBounds();
+        if (Bounds.BoxExtent.Z > UE_SMALL_NUMBER)
+        {
+            const float Scale = HalfHeight / Bounds.BoxExtent.Z;
+            Mesh->SetRelativeScale3D(FVector(Scale));
+            Mesh->SetRelativeLocation(FVector(0.0f, 0.0f, -Bounds.Origin.Z * Scale));
+        }
+    }
+}
+
+void AGunnerZombie::ApplyArchetype(const FGunnerZombieArchetype& Archetype)
+{
+    TypeId = Archetype.TypeId;
+    ScoreValue = FMath::Max(0, Archetype.ScoreValue);
+
+    // 体型：胶囊半高与半径一起缩放，Titan 更大、Runner 更小
+    const float SafeScale = FMath::Clamp(Archetype.BodyScale, 0.2f, 4.0f);
+    const float HalfHeight = StandingHalfHeight * SafeScale;
+    if (Capsule)
+    {
+        Capsule->SetCapsuleSize(BaseCapsuleRadius * SafeScale, HalfHeight);
+    }
+    SetupMeshVisual(Archetype.SkeletalMesh, HalfHeight);
+
+    // 动画为空时保留类默认动画（Basic 档）；非空则必须与该网格是同一套骨架
+    if (Archetype.WalkAnimation)
+    {
+        WalkAnimation = Archetype.WalkAnimation;
+    }
+    if (Archetype.HitAnimation)
+    {
+        HitAnimation = Archetype.HitAnimation;
+    }
+    if (Archetype.DeathAnimation)
+    {
+        DeathAnimation = Archetype.DeathAnimation;
+    }
+
+    // 基础属性 × 原型倍率
+    Health = FMath::Max(1.0f, BaseHealth * FMath::Max(0.01f, Archetype.HealthMultiplier));
+    MoveSpeed = FMath::Max(0.0f, BaseMoveSpeed * FMath::Max(0.0f, Archetype.MoveSpeedMultiplier));
+    ContactDamage = FMath::Max(0.0f, BaseContactDamage * FMath::Max(0.0f, Archetype.ContactDamageMultiplier));
+
+    // 受击减速也按类型区分：倍率 1 = 不减速
+    HitSlowSpeedMultiplier = FMath::Clamp(Archetype.HitSlowSpeedMultiplier, 0.0f, 1.0f);
+    HitSlowDuration = FMath::Max(0.0f, Archetype.HitSlowDuration);
+    ClearSlow();
+}
+
 void AGunnerZombie::BeginPlay()
 {
     Super::BeginPlay();
@@ -85,13 +151,23 @@ void AGunnerZombie::BeginPlay()
     {
         Mesh->PlayAnimation(WalkAnimation, true);
     }
-    SetLifeSpan(25.0f);
+
+    // 生命周期按实际推进时间动态计算：极慢的 Titan 也要来得及走到编队，不能在半路被回收
+    const float TravelSeconds = 2200.0f / FMath::Max(GetCurrentMoveSpeed(), 1.0f);
+    SetLifeSpan(FMath::Max(25.0f, TravelSeconds + 12.0f));
 
     UE_LOG(LogTemp, Warning,
-        TEXT("[Gunner] Zombie %s spawned Y=%.0f mesh=%s formation=%s"),
+        TEXT("[Gunner] Zombie %s[%s] spawned Y=%.0f hp=%.0f speed=%.0f dmg=%.0f score=%d slow=%.2f/%.2fs mesh=%s formation=%s"),
         *GetName(),
+        *TypeId.ToString(),
         GetActorLocation().Y,
-        Mesh->GetSkeletalMeshAsset() ? TEXT("ok") : TEXT("null"),
+        Health,
+        MoveSpeed,
+        ContactDamage,
+        ScoreValue,
+        HitSlowSpeedMultiplier,
+        HitSlowDuration,
+        Mesh->GetSkeletalMeshAsset() ? *Mesh->GetSkeletalMeshAsset()->GetName() : TEXT("null"),
         Formation.IsValid() ? TEXT("ok") : TEXT("null"));
 }
 
@@ -128,8 +204,9 @@ void AGunnerZombie::Tick(float DeltaSeconds)
         if (bLogTick)
         {
             UE_LOG(LogTemp, Warning,
-                TEXT("[Gunner] Zombie %s stalled target=%s defeated=%d Y=%.0f"),
+                TEXT("[Gunner] Zombie %s[%s] stalled target=%s defeated=%d Y=%.0f"),
                 *GetName(),
+                *TypeId.ToString(),
                 IsValid(Target) ? *Target->GetName() : TEXT("null"),
                 (IsValid(Target) && Target->IsDefeated()) ? 1 : 0,
                 GetActorLocation().Y);
@@ -141,8 +218,10 @@ void AGunnerZombie::Tick(float DeltaSeconds)
 
     if (bLogTick)
     {
-        UE_LOG(LogTemp, Warning, TEXT("[Gunner] Zombie %s Y=%.0f GapY=%.0f"),
-            *GetName(), GetActorLocation().Y, GapY);
+        UE_LOG(LogTemp, Warning,
+            TEXT("[Gunner] Zombie %s[%s] Y=%.0f GapY=%.0f speed=%.0f slowed=%d blocked=%d"),
+            *GetName(), *TypeId.ToString(), GetActorLocation().Y, GapY,
+            GetCurrentMoveSpeed(), IsSlowed() ? 1 : 0, bBlockedByAhead ? 1 : 0);
     }
 
     if (GapY <= StopDistanceY)
@@ -151,8 +230,8 @@ void AGunnerZombie::Tick(float DeltaSeconds)
         {
             bReached = true;
             UE_LOG(LogTemp, Warning,
-                TEXT("[Gunner] Zombie %s contact GapY=%.0f damage=%.0f"),
-                *GetName(), GapY, ContactDamage);
+                TEXT("[Gunner] Zombie %s[%s] contact GapY=%.0f damage=%.0f"),
+                *GetName(), *TypeId.ToString(), GapY, ContactDamage);
             Target->ReceiveDamage(ContactDamage);
 
             // 自爆消失：Destroy 之后不能再访问任何成员
@@ -161,7 +240,44 @@ void AGunnerZombie::Tick(float DeltaSeconds)
         return;
     }
 
-    AddActorWorldOffset(FVector(0.0f, -GetCurrentMoveSpeed() * DeltaSeconds, 0.0f), true);
+    // 推进并防重叠：同车道前方若有存活僵尸，最多跟到「双方半径之和 + 间隔」处，不超车、不穿插
+    const float DesiredAdvance = GetCurrentMoveSpeed() * DeltaSeconds;
+    float AllowedAdvance = DesiredAdvance;
+    const FVector MyLocation = GetActorLocation();
+    const float MyRadius = GetBodyRadius() + MinSeparationPadding;
+
+    for (TActorIterator<AGunnerZombie> It(GetWorld()); It; ++It)
+    {
+        const AGunnerZombie* Other = *It;
+        if (Other == this || !Other->IsAliveZombie())
+        {
+            continue;
+        }
+
+        const FVector OtherLocation = Other->GetActorLocation();
+        const float MinCenterDistance = MyRadius + Other->GetBodyRadius();
+        if (FMath::Abs(OtherLocation.X - MyLocation.X) >= MinCenterDistance)
+        {
+            // 横向错开，不在同一列，无需限速
+            continue;
+        }
+
+        const float AheadGapY = MyLocation.Y - OtherLocation.Y;
+        if (AheadGapY < -KINDA_SMALL_NUMBER)
+        {
+            // 对方在自己身后（Y 更大），由对方自己限速跟随
+            continue;
+        }
+
+        const float ClearDistance = AheadGapY - MinCenterDistance;
+        AllowedAdvance = FMath::Min(AllowedAdvance, FMath::Max(0.0f, ClearDistance));
+    }
+
+    bBlockedByAhead = AllowedAdvance < DesiredAdvance - UE_SMALL_NUMBER;
+    if (AllowedAdvance > 0.0f)
+    {
+        AddActorWorldOffset(FVector(0.0f, -AllowedAdvance, 0.0f), true);
+    }
 }
 
 void AGunnerZombie::ApplyStatMultipliers(
@@ -213,12 +329,17 @@ float AGunnerZombie::GetCurrentMoveSpeed() const
     return MoveSpeed * SpeedScale;
 }
 
+float AGunnerZombie::GetBodyRadius() const
+{
+    return Capsule ? Capsule->GetScaledCapsuleRadius() : 0.0f;
+}
+
 void AGunnerZombie::SetFormation(APlayerFormation* InFormation)
 {
     Formation = InFormation;
 
-    UE_LOG(LogTemp, Warning, TEXT("[Gunner] Zombie %s bound to %s"),
-        *GetName(),
+    UE_LOG(LogTemp, Warning, TEXT("[Gunner] Zombie %s[%s] bound to %s"),
+        *GetName(), *TypeId.ToString(),
         InFormation ? *InFormation->GetName() : TEXT("null"));
 }
 
@@ -230,9 +351,16 @@ void AGunnerZombie::ReceiveProjectileDamage(float Damage)
     }
 
     Health = FMath::Max(0.0f, Health - Damage);
-    UE_LOG(LogTemp, Verbose, TEXT("Zombie %s took %.1f damage and has %.1f health"), *GetName(), Damage, Health);
+    UE_LOG(LogTemp, Verbose, TEXT("Zombie %s[%s] took %.1f damage and has %.1f health"),
+        *GetName(), *TypeId.ToString(), Damage, Health);
     if (Health == 0.0f)
     {
+        // 被子弹击杀才计分（接触自爆走 Tick 分支，不经过这里）
+        if (AGunnerGameMode* GameMode = GetWorld()->GetAuthGameMode<AGunnerGameMode>())
+        {
+            GameMode->NotifyZombieKilled(this);
+        }
+
         Capsule->SetCollisionEnabled(ECollisionEnabled::NoCollision);
         SetActorTickEnabled(false);
         if (DeathAnimation)
@@ -243,7 +371,7 @@ void AGunnerZombie::ReceiveProjectileDamage(float Damage)
         return;
     }
 
-    // 受击减速：按蓝图配置刷新减速（倍率 >=1 或时长 <=0 时无效果）
+    // 受击减速：按原型/蓝图配置刷新减速（倍率 >=1 或时长 <=0 时无效果）
     ApplySlow(HitSlowSpeedMultiplier, HitSlowDuration);
 
     if (HitAnimation)

@@ -1,4 +1,5 @@
 #include "WeaponComponent.h"
+#include "GunnerGameMode.h"
 #include "Projectile.h"
 #include "Engine/World.h"
 #include "TimerManager.h"
@@ -59,6 +60,15 @@ void UWeaponComponent::Fire()
     if (!Owner || !ProjectileClass || !GetWorld())
     {
         return;
+    }
+
+    // 开始界面与结束界面不开火，进入战斗阶段后才射击
+    if (const AGunnerGameMode* GameMode = GetWorld()->GetAuthGameMode<AGunnerGameMode>())
+    {
+        if (GameMode->GetGamePhase() != EGunnerGamePhase::Playing)
+        {
+            return;
+        }
     }
 
     const FVector SpawnLocation =

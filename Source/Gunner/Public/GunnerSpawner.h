@@ -2,14 +2,30 @@
 
 #include "CoreMinimal.h"
 #include "GameFramework/Actor.h"
+#include "GunnerZombie.h"
 #include "GunnerSpawner.generated.h"
 
-class AGunnerZombie;
 class APlayerFormation;
 
 /**
- * 单个波次的配置：数量、节奏与僵尸属性倍率，全部可在蓝图里改。
- * 属性倍率是在僵尸蓝图默认属性（BP_Zombie 的 MoveSpeed/Health/ContactDamage）基础上相乘。
+ * 波次里对某一种僵尸类型的权重：Weight 越大越容易被抽中（Weight=0 不会出）。
+ * TypeId 需与 Spawner 的 ZombieTypes 中某个原型的 TypeId 一致。
+ */
+USTRUCT(BlueprintType)
+struct GUNNER_API FGunnerZombieTypeWeight
+{
+    GENERATED_BODY()
+
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Wave|Types")
+    FName TypeId;
+
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Wave|Types", meta = (ClampMin = "0.0", UIMin = "0.0"))
+    float Weight = 1.0f;
+};
+
+/**
+ * 单个波次的配置：数量、节奏、出怪类型权重与僵尸属性倍率，全部可在蓝图里改。
+ * 属性倍率会叠加在僵尸原型（ZombieTypes）算出的属性之上。
  */
 USTRUCT(BlueprintType)
 struct GUNNER_API FGunnerWaveConfig
@@ -28,11 +44,15 @@ struct GUNNER_API FGunnerWaveConfig
     UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Wave", meta = (ClampMin = "0.0", UIMin = "0.0"))
     float StartDelay = 1.0f;
 
-    // 本波使用的僵尸蓝图类；为空则使用 Spawner 的 DefaultZombieClass
-    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Wave")
+    // 本波各类型的出现权重；为空时在 Spawner 的全部原型中等权随机
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Wave|Types")
+    TArray<FGunnerZombieTypeWeight> TypeWeights;
+
+    // 旧路径（Spawner 未配置 ZombieTypes 时生效）：本波指定僵尸蓝图类，为空则用 DefaultZombieClass
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Wave|Legacy")
     TSubclassOf<AGunnerZombie> ZombieClass;
 
-    // 本波僵尸血量倍率
+    // 本波僵尸血量倍率（叠加在原型/蓝图属性上）
     UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Wave|Stats", meta = (ClampMin = "0.05", UIMin = "0.05"))
     float HealthMultiplier = 1.0f;
 
@@ -65,9 +85,18 @@ public:
     virtual void BeginPlay() override;
     virtual void Tick(float DeltaSeconds) override;
 
+    // ---------- 蓝图配置：僵尸原型 ----------
+
+    /**
+     * 僵尸原型表（通用生成系统的数据源）：网格/动画/体型/积分/血量·速度·伤害倍率/受击减速都配置在这里。
+     * 非空时生成器统一用同一个僵尸类生成并按原型施加差异；为空时退回旧的按蓝图类生成路径。
+     */
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Spawn|Archetypes")
+    TArray<FGunnerZombieArchetype> ZombieTypes;
+
     // ---------- 蓝图配置：波次 ----------
 
-    // 默认僵尸蓝图类；波次里未单独指定 ZombieClass 时使用，仍为空则退回编队的 ZombieClass / C++ 基类
+    // 旧路径（未配置 ZombieTypes 时生效）：默认僵尸蓝图类
     UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Spawn|Waves")
     TSubclassOf<AGunnerZombie> DefaultZombieClass;
 
@@ -175,6 +204,10 @@ private:
     APlayerFormation* ResolveFormation();
     void BeginWave(int32 WaveIndex);
     void EnterNextWaveOrFinish();
+
+    // 按本波 TypeWeights 加权随机抽一个原型；ZombieTypes 为空时返回 nullptr（走旧路径）
+    const FGunnerZombieArchetype* PickArchetype(const FGunnerWaveConfig& Wave) const;
+
     bool SpawnOneZombie(const FGunnerWaveConfig& Wave);
     void CleanupAliveZombies();
 };

@@ -120,32 +120,9 @@ void APlayerFormation::BeginPlay()
         }
     }
 
-    // 血量闭环验证模式：侧后方机位，同时拍到编队与来敌，跑完自动退出
+    // 血量闭环验证模式：固定使用关卡相机（与正常游玩同一机位），定时截图后自动退出
     if (FParse::Param(FCommandLine::Get(), TEXT("GunnerHudPreview")))
     {
-        FTimerHandle PreviewCamera;
-        GetWorldTimerManager().SetTimer(PreviewCamera, [this, Origin]()
-        {
-            APlayerController* Controller = GetWorld()->GetFirstPlayerController();
-            if (!Controller)
-            {
-                return;
-            }
-
-            const FVector CameraPosition =
-                Origin + FVector(0.0f, -650.0f, 520.0f);
-            const FVector CameraFocus =
-                Origin + FVector(0.0f, 700.0f, 60.0f);
-
-            ACameraActor* PreviewActor = GetWorld()->SpawnActor<ACameraActor>(
-                CameraPosition,
-                (CameraFocus - CameraPosition).Rotation());
-            if (PreviewActor)
-            {
-                Controller->SetViewTarget(PreviewActor);
-            }
-        }, 1.0f, false);
-
         // 3.0s 满血 / 9.0s 僵尸逼近 / 10.8s 首次撞击 / 12.0s 归零 / 14.0s 结算
         static const float HudCaptureTimes[] = { 3.0f, 9.0f, 10.8f, 12.0f, 14.0f };
         for (int32 Index = 0; Index < UE_ARRAY_COUNT(HudCaptureTimes); ++Index)
@@ -174,17 +151,11 @@ void APlayerFormation::Tick(float DeltaTime)
 {
     Super::Tick(DeltaTime);
 
-    if (IsDefeated())
+    // 只有战斗阶段才接受拖拽：开始界面与结束界面由 HUD 接管输入
+    const AGunnerGameMode* GameMode = GetWorld()->GetAuthGameMode<AGunnerGameMode>();
+    if ((GameMode && GameMode->GetGamePhase() != EGunnerGamePhase::Playing) || IsDefeated())
     {
-        // 失败后不再响应拖拽，按 R 重开当前关卡
-        if (APlayerController* PC = GetWorld()->GetFirstPlayerController())
-        {
-            if (PC->IsInputKeyDown(EKeys::R))
-            {
-                const FString LevelName = UGameplayStatics::GetCurrentLevelName(this, true);
-                UGameplayStatics::OpenLevel(this, FName(*LevelName));
-            }
-        }
+        bDragging = false;
         return;
     }
 
