@@ -3,6 +3,7 @@
 #include "CoreMinimal.h"
 #include "AbilitySystemInterface.h"
 #include "GameFramework/Pawn.h"
+#include "GunnerWeapon.h"
 #include "PlayerFormation.generated.h"
 
 class USceneComponent;
@@ -10,7 +11,13 @@ class ASoldier;
 class AGunnerZombie;
 class UAbilitySystemComponent;
 class UGunnerAttributeSet;
+class UGunnerTracerComponent;
+struct FOnAttributeChangeData;
 
+DECLARE_DYNAMIC_MULTICAST_DELEGATE_OneParam(FGunnerWeaponTypeChanged, EGunnerWeapon, NewWeapon);
+DECLARE_DYNAMIC_MULTICAST_DELEGATE_TwoParams(FGunnerSquadChanged, int32, PreviousSize, int32, CurrentSize);
+DECLARE_DYNAMIC_MULTICAST_DELEGATE_TwoParams(FGunnerWeaponChanged, int32, PowerLevel, int32, RapidLevel);
+DECLARE_DYNAMIC_MULTICAST_DELEGATE_TwoParams(FGunnerHealthChanged, float, PreviousHealth, float, CurrentHealth);
 
 UCLASS()
 class GUNNER_API APlayerFormation : public APawn, public IAbilitySystemInterface
@@ -29,19 +36,19 @@ public:
     virtual void Tick(float DeltaTime) override;
 
 protected:
-    // GAS£ºÄÜÁ¦ÏµÍ³×é¼şÓëÍæ¼ÒÊôĞÔ¼¯£¨ÑªÁ¿/×î´óÑªÁ¿£©
+    // GASï¼šèƒ½åŠ›ç³»ç»Ÿç»„ä»¶ä¸ç©å®¶å±æ€§é›†ï¼ˆè¡€é‡/æœ€å¤§è¡€é‡ï¼‰
     UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category = "Abilities")
     TObjectPtr<UAbilitySystemComponent> AbilitySystemComponent;
 
     UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category = "Abilities")
     TObjectPtr<UGunnerAttributeSet> AttributeSet;
 
-    // ¸ù×é¼ş
+    // æ ¹ç»„ä»¶
     UPROPERTY(VisibleAnywhere, BlueprintReadOnly,
         Category = "Player")
     USceneComponent* SceneRoot;
 
-    // ÒÆ¶¯²ÎÊı
+    // ç§»åŠ¨å‚æ•°
     UPROPERTY(VisibleAnywhere, BlueprintReadOnly,
         Category = "Movement")
     float TargetX = 0.0f;
@@ -58,48 +65,58 @@ protected:
         Category = "Movement")
     float MoveInterpSpeed = 10.0f;
 
+    // çµæ•åº¦ï¼Œ1400 å¯¹åº”é¼ æ ‡æˆ–è§¦ç‚¹çš„å®é™…ä½ç§»ï¼Œæ—§å…³å¡çš„è´Ÿæ•°ä¹Ÿå–ç»å¯¹å€¼ã€‚
     UPROPERTY(EditAnywhere, BlueprintReadWrite,
-        Category = "Movement")
+        Category = "Movement", meta = (DisplayName = "æ‹–æ‹½çµæ•åº¦ï¼ˆ1400 ä¸ºåŸé€Ÿï¼‰"))
     float DragWorldWidth = 1400.0f;
 
-    // Éú³ÉÄÄÖÖ×ÓÀà½©Ê¬£»Áô¿ÕÔòÍË»¯Îª AGunnerZombie »ùÀà
+    // ç”Ÿæˆå“ªç§å­ç±»åƒµå°¸ï¼›ç•™ç©ºåˆ™é€€åŒ–ä¸º AGunnerZombie åŸºç±»
     UPROPERTY(EditDefaultsOnly, BlueprintReadWrite, Category = "Spawn")
     TSubclassOf<AGunnerZombie> ZombieClass;
 
-    // Ê¿±øÀ¶Í¼ÀàĞÍ
+    // å£«å…µè“å›¾ç±»å‹
     UPROPERTY(EditAnywhere, BlueprintReadOnly,
         Category = "Formation")
     TSubclassOf<ASoldier> SoldierClass;
 
-    // ³õÊ¼ÈËÊı
+    // æ— å°½é˜²çº¿çš„åˆå§‹äººæ•°ã€‚å…¬è·¯çªå›´ä½¿ç”¨å•ç‹¬çš„ RouteInitialCountã€‚
     UPROPERTY(EditAnywhere, BlueprintReadOnly,
-        Category = "Formation", meta = (ClampMin = "1"))
+        Category = "Formation", meta = (DisplayName = "æ— å°½åˆå§‹äººæ•°", ClampMin = "1", ClampMax = "100"))
     int32 InitialSoldierCount = 1;
 
-    // Ê¿±øÖ®¼äµÄ¾àÀë
+    UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Formation", meta = (DisplayName = "æ— å°½äººæ•°ä¸Šé™", ClampMin = "1", ClampMax = "100"))
+    int32 EndlessSquadLimit = 20;
+
+    UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Formation", meta = (DisplayName = "æ— å°½æ¯æ’äººæ•°", ClampMin = "1", ClampMax = "12"))
+    int32 EndlessColumns = 5;
+
+    UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Formation", meta = (DisplayName = "æ— å°½å‰åé—´è·", ClampMin = "1"))
+    float EndlessRowSpacing = 88.f;
+
+    // æ— å°½é˜²çº¿çš„å£«å…µé—´è·
     UPROPERTY(EditAnywhere, BlueprintReadWrite,
-        Category = "Formation")
+        Category = "Formation", meta = (DisplayName = "æ— å°½å£«å…µé—´è·", ClampMin = "1"))
     float SoldierSpacing = 100.0f;
 
-    // µ±Ç°±à¶ÓÖĞµÄËùÓĞÊ¿±ø
+    // å½“å‰ç¼–é˜Ÿä¸­çš„æ‰€æœ‰å£«å…µ
     UPROPERTY(VisibleAnywhere, BlueprintReadOnly,
         Category = "Formation")
     TArray<TObjectPtr<ASoldier>> Soldiers;
 
 public:
-    // Íæ¼Ò³õÊ¼×î´óÑªÁ¿£ºBeginPlay Ê±Ğ´Èë GAS ÊôĞÔ¼¯£¨ÕæÕıµÄÔËĞĞÊ±ÊıÖµÔÚ UGunnerAttributeSet ÉÏ£©
+    // ç©å®¶åˆå§‹æœ€å¤§è¡€é‡ï¼šBeginPlay æ—¶å†™å…¥ GAS å±æ€§é›†ï¼ˆçœŸæ­£çš„è¿è¡Œæ—¶æ•°å€¼åœ¨ UGunnerAttributeSet ä¸Šï¼‰
     UPROPERTY(EditAnywhere, BlueprintReadOnly,
-        Category = "Player")
+        Category = "Player", meta = (ClampMin = "1"))
     float MaxHealth = 100.0f;
 
     UFUNCTION(BlueprintCallable, Category = "Player")
     void ReceiveDamage(float Amount);
 
-    // »ØÑª£º×ß GAS GameplayEffect£¨ÕıÖµ£©£¬ÓÉÊôĞÔ¼¯Ç¯ÖÆµ½ MaxHealth
+    // å›è¡€ï¼šèµ° GAS GameplayEffectï¼ˆæ­£å€¼ï¼‰ï¼Œç”±å±æ€§é›†é’³åˆ¶åˆ° MaxHealth
     UFUNCTION(BlueprintCallable, Category = "Player")
     void Heal(float Amount);
 
-    // ¶ÔÑªÁ¿Ê©¼Ó´ø·ûºÅÔöÁ¿£¨¸ºÖµ¿ÛÑª¡¢ÕıÖµ»ØÑª£©£¬À¶Í¼¿ÉÓÃÀ´×öÏİÚå¡¢³ÖĞøÉËº¦µÈÀ©Õ¹
+    // å¯¹è¡€é‡æ–½åŠ å¸¦ç¬¦å·å¢é‡ï¼ˆè´Ÿå€¼æ‰£è¡€ã€æ­£å€¼å›è¡€ï¼‰ï¼Œè“å›¾å¯ç”¨æ¥åšé™·é˜±ã€æŒç»­ä¼¤å®³ç­‰æ‰©å±•
     UFUNCTION(BlueprintCallable, Category = "Player|GAS")
     void ApplyHealthDelta(float Delta);
 
@@ -112,10 +129,10 @@ public:
     UFUNCTION(BlueprintPure, Category = "Player")
     float GetMaxHealth() const;
 
-    // IAbilitySystemInterface£ºÀ¶Í¼/¼¼ÄÜÏµÍ³Í¨¹ıËü»ñÈ¡ ASC ²¢Ê©¼Ó GameplayEffect
+    // IAbilitySystemInterfaceï¼šè“å›¾/æŠ€èƒ½ç³»ç»Ÿé€šè¿‡å®ƒè·å– ASC å¹¶æ–½åŠ  GameplayEffect
     virtual UAbilitySystemComponent* GetAbilitySystemComponent() const override;
 
-    // ÑéÖ¤ÓÃÎŞµĞ¿ª¹Ø£ºÃüÁîĞĞ -GunnerInvincible Ê±¿ªÆô£¬ÊÜ»÷Ö»¼ÇÈÕÖ¾²»¿ÛÑª
+    // éªŒè¯ç”¨æ— æ•Œå¼€å…³ï¼šå‘½ä»¤è¡Œ -GunnerInvincible æ—¶å¼€å¯ï¼Œå—å‡»åªè®°æ—¥å¿—ä¸æ‰£è¡€
     UPROPERTY(EditAnywhere, BlueprintReadWrite,
         Category = "Player")
     bool bInvincible = false;
@@ -123,16 +140,134 @@ public:
     UFUNCTION(BlueprintCallable, Category = "Formation")
     void AddSoldier();
 
-    // ±à¶ÓÀ¶Í¼ÉÏÅäÖÃµÄ½©Ê¬Àà£»Ë¢¹ÖÆ÷ÔÚÎ´µ¥¶ÀÅäÖÃ DefaultZombieClass Ê±ÓÃ×÷¼æÈİ»ØÍË
+    UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Gunner|ç¼–é˜Ÿ", meta = (DisplayName = "çªå›´åˆå§‹äººæ•°", ClampMin = "1", ClampMax = "100"))
+    int32 RouteInitialCount = 1;
+
+    UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Gunner|ç¼–é˜Ÿ", meta = (DisplayName = "çªå›´äººæ•°ä¸Šé™", ClampMin = "1", ClampMax = "100"))
+    int32 SquadLimit = 20;
+
+    UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Gunner|ç¼–é˜Ÿ", meta = (DisplayName = "çªå›´æ¯æ’äººæ•°", ClampMin = "1", ClampMax = "12"))
+    int32 Columns = 5;
+
+    UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Gunner|ç¼–é˜Ÿ", meta = (DisplayName = "çªå›´å·¦å³é—´è·", ClampMin = "1"))
+    float RouteSpacing = 82.f;
+
+    UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Gunner|ç¼–é˜Ÿ", meta = (DisplayName = "çªå›´å‰åé—´è·", ClampMin = "1"))
+    float RouteRowSpacing = 88.f;
+
+    // è®¾ä¸º 0 åªæ‰£è¡€ã€‚å§‹ç»ˆä¿ç•™æœ€åä¸€åé˜Ÿå‘˜ã€‚
+    UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Gunner|ç¼–é˜Ÿ", meta = (DisplayName = "çªå›´å—å‡»å‡å‘˜æ•°", ClampMin = "0", ClampMax = "100"))
+    int32 CasualtiesPerHit = 1;
+
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Gunner|ç§»åŠ¨", meta = (DisplayName = "é”®ç›˜ç§»åŠ¨é€Ÿåº¦", ClampMin = "0"))
+    float KeyboardSpeed = 1220.f;
+
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Gunner|ç§»åŠ¨", meta = (DisplayName = "å¯ç§»åŠ¨è·¯é¢åŠå®½", ClampMin = "1"))
+    float RoadHalfWidth = 584.f;
+
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Gunner|ç§»åŠ¨", meta = (DisplayName = "å•å…µåˆ¤å®šåŠå®½", ClampMin = "0"))
+    float SoldierHalfWidth = 35.f;
+
+    UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Gunner|å¼ºåŒ–", meta = (DisplayName = "åˆå§‹å¨åŠ›å¼ºåŒ–æ¬¡æ•°", ClampMin = "0", ClampMax = "999"))
+    int32 InitialPower = 0;
+
+    UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Gunner|å¼ºåŒ–", meta = (DisplayName = "åˆå§‹å°„é€Ÿå¼ºåŒ–æ¬¡æ•°", ClampMin = "0", ClampMax = "999"))
+    int32 InitialRapid = 0;
+
+    UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Gunner|å¼ºåŒ–", meta = (DisplayName = "æ¯çº§é¢å¤–ä¼¤å®³å€ç‡", ClampMin = "0"))
+    float PowerPerLevel = 0.55f;
+
+    UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Gunner|å¼ºåŒ–", meta = (DisplayName = "æ¯çº§é¢å¤–å°„é€Ÿå€ç‡", ClampMin = "0"))
+    float RatePerLevel = 0.45f;
+
+    UPROPERTY(BlueprintAssignable, Category = "Formation|Events")
+    FGunnerSquadChanged OnSquadChanged;
+
+    UPROPERTY(BlueprintAssignable, Category = "Formation|Events")
+    FGunnerWeaponChanged OnWeaponLevelsChanged;
+
+    UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Gunner|å¼ºåŒ–", meta = (DisplayName = "å¼€å±€æ­¦å™¨ç±»å‹"))
+    EGunnerWeapon InitialWeapon = EGunnerWeapon::Rifle;
+
+    UPROPERTY(BlueprintAssignable, Category = "Formation|Events")
+    FGunnerWeaponTypeChanged OnWeaponTypeChanged;
+
+    UFUNCTION(BlueprintPure, Category = "Formation|Weapon")
+    EGunnerWeapon GetWeaponType() const { return WeaponType; }
+
+    UFUNCTION(BlueprintPure, Category = "Formation|Weapon")
+    int32 GetWeaponLevel() const { return GunnerWeapon::Level(WeaponType); }
+
+    UFUNCTION(BlueprintCallable, Category = "Formation|Weapon")
+    void SetWeaponType(EGunnerWeapon NewWeapon);
+
+    UFUNCTION(BlueprintCallable, Category = "Formation|Weapon")
+    bool AdvanceWeapon();
+
+    UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category = "Formation|Weapon")
+    TObjectPtr<UGunnerTracerComponent> Tracers;
+
+    UPROPERTY(BlueprintAssignable, Category = "Formation|Events")
+    FGunnerHealthChanged OnHealthChanged;
+
+    void BeginRoute();
+    void CancelDrag() { bDragging = false; }
+    UFUNCTION(BlueprintCallable, Category = "Formation")
+    void SetSquadSize(int32 NewSize);
+
+    UFUNCTION(BlueprintPure, Category = "Formation")
+    int32 GetSquadLimit() const { return FMath::Clamp(bOnRoute ? SquadLimit : EndlessSquadLimit, 1, 100); }
+
+    UFUNCTION(BlueprintPure, Category = "Formation")
+    int32 GetEndlessInitialCount() const { return FMath::Clamp(InitialSoldierCount, 1, FMath::Clamp(EndlessSquadLimit, 1, 100)); }
+
+    float EstimateGateHitsPerSecond(float HalfWidth, float Distance) const;
+
+    UFUNCTION(BlueprintPure, Category = "Formation")
+    int32 GetRouteInitialCount() const { return FMath::Clamp(RouteInitialCount, 1, FMath::Clamp(SquadLimit, 1, 100)); }
+
+    UFUNCTION(BlueprintPure, Category = "Formation")
+    int32 GetSquadSize() const { return Soldiers.Num(); }
+    UFUNCTION(BlueprintPure, Category = "Formation")
+    float GetFrontHalfWidth() const;
+    UFUNCTION(BlueprintCallable, Category = "Formation|Weapon")
+    void UpgradeWeapon(bool bRapid);
+
+    UFUNCTION(BlueprintCallable, Category = "Formation|Weapon")
+    void SetWeaponLevels(int32 NewPower, int32 NewRapid);
+
+    UFUNCTION(BlueprintPure, Category = "Formation")
+    int32 GetPower() const { return Power; }
+    UFUNCTION(BlueprintPure, Category = "Formation")
+    int32 GetRapid() const { return Rapid; }
+    UFUNCTION(BlueprintPure, Category = "Formation")
+    float GetDamageScale() const { return 1.0f + Power * PowerPerLevel; }
+    UFUNCTION(BlueprintPure, Category = "Formation")
+    float GetRateScale() const { return 1.0f + Rapid * RatePerLevel; }
+    UFUNCTION(BlueprintPure, Category = "Formation")
+    bool IsOnRoute() const { return bOnRoute; }
+    UFUNCTION(BlueprintPure, Category = "Formation")
+    float GetLastDamageTime() const { return LastDamageTime; }
+
+    // ç¼–é˜Ÿè“å›¾ä¸Šé…ç½®çš„åƒµå°¸ç±»ï¼›åˆ·æ€ªå™¨åœ¨æœªå•ç‹¬é…ç½® DefaultZombieClass æ—¶ç”¨ä½œå…¼å®¹å›é€€
     UFUNCTION(BlueprintPure, Category = "Spawn")
     TSubclassOf<AGunnerZombie> GetZombieClass() const { return ZombieClass; }
 
 private:
+    EGunnerWeapon WeaponType = EGunnerWeapon::Rifle;
+    bool bOnRoute = false;
+    int32 Power = 0;
+    int32 Rapid = 0;
+    float LastDamageTime = -10.0f;
+    float ClampToRoad(float X) const;
     float LastPointerX = 0.0f;
 
     bool bDragging = false;
 
     void UpdatePointerInput();
 
+    void SpawnSoldier();
+    int32 GetColumnCount() const { return FMath::Max(1, bOnRoute ? Columns : EndlessColumns); }
     void UpdateFormation();
+    void HandleHealthChanged(const FOnAttributeChangeData& Change);
 };

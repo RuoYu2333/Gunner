@@ -47,13 +47,14 @@ AGunnerSpawner::AGunnerSpawner()
     static const ConstructorHelpers::FObjectFinder<UAnimSequence> ArmDeath(
         TEXT("/Game/Enemies/Zombie/Zombie_Arm/SkeletalMeshes/Zombie_ArmDeath.Zombie_ArmDeath"));
 
-    auto MakeArchetype = [](const TCHAR* Id, int32 Score, float BodyScale,
+    auto MakeArchetype = [](const TCHAR* Id, int32 Score, float DropPercent, float BodyScale,
         float HealthMul, float SpeedMul, float DamageMul, float SlowMultiplier, float SlowDuration,
         USkeletalMesh* InMesh, UAnimSequence* InWalk, UAnimSequence* InHit, UAnimSequence* InDeath)
     {
         FGunnerZombieArchetype Type;
         Type.TypeId = FName(Id);
         Type.ScoreValue = Score;
+        Type.WeaponDropPercent = DropPercent;
         Type.BodyScale = BodyScale;
         Type.HealthMultiplier = HealthMul;
         Type.MoveSpeedMultiplier = SpeedMul;
@@ -69,19 +70,19 @@ AGunnerSpawner::AGunnerSpawner()
 
     ZombieTypes.Reset();
     // Basic：基础档 —— 100 血 / 80 速度 / 20 伤害 / 10 分，受击减速 x0.50 持续 0.8s
-    ZombieTypes.Add(MakeArchetype(TEXT("Basic"), 10, 1.00f, 1.00f, 1.00f, 1.00f, 0.50f, 0.80f,
+    ZombieTypes.Add(MakeArchetype(TEXT("Basic"), 10, 2.f, 1.00f, 1.00f, 1.00f, 1.00f, 0.50f, 0.80f,
         nullptr, nullptr, nullptr, nullptr));
     // Enhanced：皮糙肉厚 —— 150 血（x1.5）/ 72 速度（x0.9，较慢）/ 35 伤害（x1.75）/ 30 分，减速 x0.65
-    ZombieTypes.Add(MakeArchetype(TEXT("Enhanced"), 30, 1.15f, 1.50f, 0.90f, 1.75f, 0.65f, 0.80f,
+    ZombieTypes.Add(MakeArchetype(TEXT("Enhanced"), 30, 6.f, 1.15f, 1.50f, 0.90f, 1.75f, 0.65f, 0.80f,
         ChubbyMesh.Object, ChubbyWalk.Object, ChubbyHit.Object, ChubbyDeath.Object));
     // Runner：脆皮高速 —— 80 血（x0.8）/ 152 速度（x1.9，很快）/ 15 伤害（x0.75）/ 25 分，受击减速更狠 x0.35 持续 0.9s
-    ZombieTypes.Add(MakeArchetype(TEXT("Runner"), 25, 0.85f, 0.80f, 1.90f, 0.75f, 0.35f, 0.90f,
+    ZombieTypes.Add(MakeArchetype(TEXT("Runner"), 25, 4.f, 0.85f, 0.80f, 1.90f, 0.75f, 0.35f, 0.90f,
         RibcageMesh.Object, RibcageWalk.Object, RibcageHit.Object, RibcageDeath.Object));
     // Titan：巨型肉盾 —— 500 血（x5）/ 40 速度（x0.5，极慢）/ 50 伤害（x2.5）/ 50 分，受击几乎不减速 x0.95 持续 0.4s
-    ZombieTypes.Add(MakeArchetype(TEXT("Titan"), 50, 1.55f, 5.00f, 0.50f, 2.50f, 0.95f, 0.40f,
+    ZombieTypes.Add(MakeArchetype(TEXT("Titan"), 50, 12.f, 1.55f, 5.00f, 0.50f, 2.50f, 0.95f, 0.40f,
         ArmMesh.Object, ArmWalk.Object, ArmHit.Object, ArmDeath.Object));
 
-    // ---------- 默认 4 波：数量/类型配比递增、间隔缩短、属性按倍率成长 ----------
+    // 开局手工配置四波。后续以最后一行作为基准，根据实际波数动态生成。
     // 全部可在蓝图子类或关卡实例的 Details 面板里改，不用重编译
     auto MakeTypeWeight = [](const TCHAR* Id, float Weight)
     {
@@ -120,20 +121,80 @@ AGunnerSpawner::AGunnerSpawner()
           MakeTypeWeight(TEXT("Runner"), 1.0f), MakeTypeWeight(TEXT("Titan"), 1.0f) }));
 }
 
+void FGunnerOpeningWaves::Apply(FGunnerWaveConfig& Wave, int32 WaveIndex) const
+{
+    if (WaveIndex < WaveCount)
+    {
+        Wave.SpawnInterval *= FMath::Max(.05f, IntervalScale);
+        Wave.HealthMultiplier *= FMath::Max(.05f, HealthScale);
+        Wave.MoveSpeedMultiplier *= FMath::Max(.05f, SpeedScale);
+        Wave.ContactDamageMultiplier *= FMath::Max(0.f, DamageScale);
+    }
+}
+
+void FGunnerWaveGrowth::Apply(FGunnerWaveConfig& Wave, int32 ExtraWaves) const
+{
+    if (ExtraWaves <= 0)
+    {
+        return;
+    }
+    // 每波直接从表末基准求值，不累乘上一波的结果，也不按怪物总数申请内存。
+    const int64 Count = int64(Wave.ZombieCount) + int64(ExtraWaves) * FMath::Max(0, EnemiesPerWave);
+    Wave.ZombieCount = int32(FMath::Clamp<int64>(Count, 1, MAX_int32));
+    if (WavesPerGroupIncrease > 0)
+    {
+        const int32 GroupLimit = FMath::Max(Wave.GroupSize, FMath::Clamp(MaxGroupSize, 1, 24));
+        Wave.GroupSize = int32(FMath::Min<int64>(int64(Wave.GroupSize) + ExtraWaves / WavesPerGroupIncrease, GroupLimit));
+    }
+    const double N = ExtraWaves;
+    Wave.HealthMultiplier *= 1. + FMath::Max(0.f, HealthLinear) * N + FMath::Max(0.f, HealthQuadratic) * N * N;
+
+    // 自定义上限不能让下一波反而比基准波更慢、更弱。
+    Wave.MoveSpeedMultiplier = FMath::Min(Wave.MoveSpeedMultiplier + ExtraWaves * FMath::Max(0.f, SpeedPerWave),
+        FMath::Max(Wave.MoveSpeedMultiplier, MaxSpeedMultiplier));
+    Wave.ContactDamageMultiplier = FMath::Min(Wave.ContactDamageMultiplier + ExtraWaves * FMath::Max(0.f, DamagePerWave),
+        FMath::Max(Wave.ContactDamageMultiplier, MaxDamageMultiplier));
+    const float Rate = 1.f + ExtraWaves * FMath::Max(0.f, SpawnRatePerWave);
+    Wave.SpawnInterval = FMath::Max(Wave.SpawnInterval / Rate, FMath::Min(Wave.SpawnInterval, MinSpawnInterval));
+    Wave.StartDelay = FMath::Max(Wave.StartDelay / Rate, FMath::Min(Wave.StartDelay, MinWaveDelay));
+}
+
+bool AGunnerSpawner::GetWaveConfig(int32 WaveNumber, FGunnerWaveConfig& Config) const
+{
+    if (WaveNumber < 1 || Waves.IsEmpty() || (!bInfiniteWaves && WaveNumber > Waves.Num()))
+    {
+        Config = FGunnerWaveConfig();
+        return false;
+    }
+    const int32 Index = WaveNumber - 1;
+    Config = Waves[FMath::Min(Index, Waves.Num() - 1)];
+    Growth.Apply(Config, WaveNumber - Waves.Num());
+    Opening.Apply(Config, Index);
+    if (Index == 0 && Opening.WaveCount > 0)
+    {
+        Config.StartDelay += FMath::Max(0.f, Opening.ExtraDelay);
+    }
+    Config.ZombieCount = FMath::Max(1, Config.ZombieCount);
+    Config.GroupSize = FMath::Clamp(Config.GroupSize, 1, 24);
+    Config.SpawnInterval = FMath::Max(.05f, Config.SpawnInterval);
+    Config.StartDelay = FMath::Max(0.f, Config.StartDelay);
+    return true;
+}
+
 void AGunnerSpawner::BeginPlay()
 {
     Super::BeginPlay();
 
     UE_LOG(LogTemp, Warning,
-        TEXT("[Gunner] Spawner %s BeginPlay waves=%d loop=%d autoStart=%d"),
-        *GetName(), Waves.Num(), bLoopWaves ? 1 : 0, bAutoStart ? 1 : 0);
+        TEXT("[Gunner] Spawner %s BeginPlay presets=%d infinite=%d autoStart=%d"),
+        *GetName(), Waves.Num(), bInfiniteWaves ? 1 : 0, bAutoStart ? 1 : 0);
 
     if (bAutoStart)
     {
         // 开始界面阶段不自动出怪，等 AGunnerGameMode::StartGame 统一拉起
         const AGunnerGameMode* GameMode =
             GetWorld() ? GetWorld()->GetAuthGameMode<AGunnerGameMode>() : nullptr;
-        if (GameMode && GameMode->GetGamePhase() != EGunnerGamePhase::Playing)
+        if (GameMode && (GameMode->GetGamePhase() != EGunnerGamePhase::Playing || !GameMode->IsEndless()))
         {
             UE_LOG(LogTemp, Warning,
                 TEXT("[Gunner] Spawner %s waiting for StartGame"), *GetName());
@@ -171,31 +232,18 @@ void AGunnerSpawner::Tick(float DeltaSeconds)
         PhaseTimer -= DeltaSeconds;
         if (PhaseTimer <= 0.0f)
         {
-            BeginWave(CurrentWaveIndex);
+            BeginWave();
         }
         break;
     }
 
     case EPhase::Spawning:
     {
-        if (!Waves.IsValidIndex(CurrentWaveIndex))
-        {
-            StopSpawning();
-            break;
-        }
-
-        const FGunnerWaveConfig& Wave = Waves[CurrentWaveIndex];
+        const FGunnerWaveConfig& Wave = ActiveWave;
 
         if (RemainingInWave <= 0)
         {
             Phase = EPhase::Clearing;
-            PhaseTimer = 0.0f;
-            break;
-        }
-
-        // 同屏上限：满了就暂停出怪，不消耗本波剩余数量
-        if (MaxAliveZombies > 0 && GetAliveZombieCount() >= MaxAliveZombies)
-        {
             PhaseTimer = 0.0f;
             break;
         }
@@ -206,9 +254,21 @@ void AGunnerSpawner::Tick(float DeltaSeconds)
             break;
         }
 
-        if (SpawnOneZombie(Wave))
+        // 剩余名额不足时只补到上限，不扣除未生成的名额。
+        const int32 Batch = Wave.NextGroupSize(RemainingInWave, GetAliveZombieCount(), MaxAliveZombies);
+        if (Batch <= 0)
         {
-            PhaseTimer = FMath::Max(0.05f, Wave.SpawnInterval);
+            PhaseTimer = 0.f;
+            break;
+        }
+        int32 Spawned = 0;
+        while (Spawned < Batch && SpawnOneZombie(Wave))
+        {
+            ++Spawned;
+        }
+        if (Spawned > 0)
+        {
+            PhaseTimer = FMath::Max(0.f, PhaseTimer + Spawned * Wave.SpawnInterval);
             if (RemainingInWave <= 0)
             {
                 // 本波已全部出生，等场上的清完再进下一波
@@ -228,11 +288,14 @@ void AGunnerSpawner::Tick(float DeltaSeconds)
         if (GetAliveZombieCount() == 0)
         {
             UE_LOG(LogTemp, Warning,
-                TEXT("[Gunner] Spawner %s wave %d/%d cleared"),
-                *GetName(), CurrentWaveIndex + 1, Waves.Num());
+                TEXT("[Gunner] Spawner %s wave %d cleared"),
+                *GetName(), CurrentWaveIndex + 1);
 
             OnWaveCleared.Broadcast(CurrentWaveIndex);
-            EnterNextWaveOrFinish();
+            if (Phase == EPhase::Clearing)
+            {
+                QueueWave(int32(FMath::Min<int64>(int64(CurrentWaveIndex) + 2, MAX_int32)));
+            }
         }
         break;
     }
@@ -256,14 +319,7 @@ void AGunnerSpawner::StartSpawning()
     }
 
     CleanupAliveZombies();
-    CurrentWaveIndex = 0;
-    RemainingInWave = 0;
-    Phase = EPhase::BetweenWaves;
-    PhaseTimer = FMath::Max(0.0f, Waves[0].StartDelay);
-
-    UE_LOG(LogTemp, Warning,
-        TEXT("[Gunner] Spawner %s start: wave 1/%d starts in %.2fs (alive=%d)"),
-        *GetName(), Waves.Num(), PhaseTimer, AliveZombies.Num());
+    QueueWave(1);
 }
 
 void AGunnerSpawner::StopSpawning()
@@ -274,8 +330,8 @@ void AGunnerSpawner::StopSpawning()
     }
 
     UE_LOG(LogTemp, Warning,
-        TEXT("[Gunner] Spawner %s stopped at wave %d/%d"),
-        *GetName(), CurrentWaveIndex + 1, Waves.Num());
+        TEXT("[Gunner] Spawner %s stopped at wave %d"),
+        *GetName(), CurrentWaveIndex + 1);
 
     Phase = EPhase::Idle;
     RemainingInWave = 0;
@@ -311,7 +367,7 @@ int32 AGunnerSpawner::GetAliveZombieCount() const
     int32 Count = 0;
     for (const TWeakObjectPtr<AGunnerZombie>& Zombie : AliveZombies)
     {
-        if (Zombie.IsValid())
+        if (Zombie.IsValid() && Zombie->IsAliveZombie())
         {
             ++Count;
         }
@@ -319,17 +375,32 @@ int32 AGunnerSpawner::GetAliveZombieCount() const
     return Count;
 }
 
-void AGunnerSpawner::BeginWave(int32 WaveIndex)
+int32 AGunnerSpawner::GetEnemiesLeft() const
 {
-    if (!Waves.IsValidIndex(WaveIndex))
+    return int32(FMath::Min<int64>(MAX_int32, int64(RemainingInWave) + GetAliveZombieCount()));
+}
+
+void AGunnerSpawner::QueueWave(int32 WaveNumber)
+{
+    if (!GetWaveConfig(WaveNumber, ActiveWave))
     {
         StopSpawning();
+        if (!bInfiniteWaves)
+        {
+            OnAllWavesFinished.Broadcast();
+        }
         return;
     }
 
-    CurrentWaveIndex = WaveIndex;
-    const FGunnerWaveConfig& Wave = Waves[WaveIndex];
-    RemainingInWave = FMath::Max(1, Wave.ZombieCount);
+    CurrentWaveIndex = WaveNumber - 1;
+    RemainingInWave = ActiveWave.ZombieCount;
+    PhaseTimer = ActiveWave.StartDelay;
+    Phase = EPhase::BetweenWaves;
+}
+
+void AGunnerSpawner::BeginWave()
+{
+    const FGunnerWaveConfig& Wave = ActiveWave;
     Phase = EPhase::Spawning;
     PhaseTimer = 0.0f;
 
@@ -353,40 +424,11 @@ void AGunnerSpawner::BeginWave(int32 WaveIndex)
     }
 
     UE_LOG(LogTemp, Warning,
-        TEXT("[Gunner] Spawner %s wave %d/%d start count=%d interval=%.2fs hp=x%.2f speed=x%.2f dmg=x%.2f types=[%s]"),
-        *GetName(), WaveIndex + 1, Waves.Num(), RemainingInWave, Wave.SpawnInterval,
+        TEXT("[Gunner] Spawner %s wave %d start count=%d group=%d interval=%.2fs hp=x%.2f speed=x%.2f dmg=x%.2f types=[%s]"),
+        *GetName(), CurrentWaveIndex + 1, RemainingInWave, Wave.GroupSize, Wave.SpawnInterval,
         Wave.HealthMultiplier, Wave.MoveSpeedMultiplier, Wave.ContactDamageMultiplier, *TypeSummary);
 
-    OnWaveStarted.Broadcast(WaveIndex, Waves.Num());
-}
-
-void AGunnerSpawner::EnterNextWaveOrFinish()
-{
-    const int32 Next = CurrentWaveIndex + 1;
-    if (Next >= Waves.Num())
-    {
-        if (!bLoopWaves)
-        {
-            Phase = EPhase::Idle;
-            RemainingInWave = 0;
-            PhaseTimer = 0.0f;
-
-            UE_LOG(LogTemp, Warning,
-                TEXT("[Gunner] Spawner %s all %d waves finished"), *GetName(), Waves.Num());
-
-            OnAllWavesFinished.Broadcast();
-            return;
-        }
-
-        CurrentWaveIndex = 0;
-    }
-    else
-    {
-        CurrentWaveIndex = Next;
-    }
-
-    Phase = EPhase::BetweenWaves;
-    PhaseTimer = FMath::Max(0.0f, Waves[CurrentWaveIndex].StartDelay);
+    OnWaveStarted.Broadcast(CurrentWaveIndex, GetWaveCount());
 }
 
 const FGunnerZombieArchetype* AGunnerSpawner::PickArchetype(const FGunnerWaveConfig& Wave) const
@@ -594,6 +636,40 @@ bool AGunnerSpawner::SpawnOneZombie(const FGunnerWaveConfig& Wave)
         RemainingInWave, GetAliveZombieCount());
 
     return true;
+}
+
+AGunnerZombie* AGunnerSpawner::SpawnRouteEnemy(FName Type, FVector Feet, float HealthScale, bool bBoss)
+{
+    APlayerFormation* Target = ResolveFormation();
+    if (!Target)
+    {
+        return nullptr;
+    }
+    const FGunnerZombieArchetype* Found = ZombieTypes.FindByPredicate(
+        [Type](const FGunnerZombieArchetype& Entry) { return Entry.TypeId == Type; });
+    FGunnerZombieArchetype Spec = Found ? *Found : FGunnerZombieArchetype();
+    Spec.BodyScale = FMath::Clamp(bBoss ? BossBodyScale : Spec.BodyScale * RouteBodyScale, 0.2f, 4.f);
+    if (bBoss)
+    {
+        Spec.ScoreValue = BossScore;
+        Spec.HitSlowSpeedMultiplier = 1.0f;
+    }
+    Feet.Z += AGunnerZombie::StandingHalfHeight * Spec.BodyScale;
+    const FTransform Transform(FRotator(0, 180, 0), Feet);
+    AGunnerZombie* Zombie = GetWorld()->SpawnActorDeferred<AGunnerZombie>(
+        DefaultZombieClass ? DefaultZombieClass.Get() : AGunnerZombie::StaticClass(),
+        Transform, this, nullptr, ESpawnActorCollisionHandlingMethod::AlwaysSpawn);
+    if (Zombie)
+    {
+        Zombie->ApplyArchetype(Spec);
+        Zombie->ApplyStatMultipliers(HealthScale, 1.0f, RouteDamageScale);
+        Zombie->SetFormation(Target);
+        Zombie->SetRouteMovement(bBoss);
+        UGameplayStatics::FinishSpawningActor(Zombie, Transform);
+        CleanupAliveZombies();
+        AliveZombies.Add(Zombie);
+    }
+    return Zombie;
 }
 
 APlayerFormation* AGunnerSpawner::ResolveFormation()

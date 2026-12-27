@@ -17,6 +17,10 @@ public:
     AProjectile();
 
     virtual void Tick(float DeltaTime) override;
+    float GetBaseDamage() const { return Damage; }
+    void ConfigurePellet(float Angle, class UGunnerTracerComponent* Tracers);
+    UFUNCTION(BlueprintCallable, Category = "Projectile")
+    void ScaleDamage(float Scale) { Damage *= FMath::Max(0.f, Scale); }
 
 protected:
     virtual void BeginPlay() override;
@@ -34,7 +38,7 @@ protected:
     UProjectileMovementComponent* ProjectileMovement;
 
     UPROPERTY(EditAnywhere, BlueprintReadWrite,
-        Category = "Projectile")
+        Category = "Projectile", meta = (ClampMin = "0"))
     float Damage = 10.0f;
 
     // 道路边界
@@ -49,12 +53,13 @@ protected:
 
     UPROPERTY(EditAnywhere, BlueprintReadWrite,
         Category = "Projectile|Bounds")
-    float RoadMinY = 0.0f;
+    float RoadMinY = -1300.0f;
 
     UPROPERTY(EditAnywhere, BlueprintReadWrite,
         Category = "Projectile|Bounds")
     float RoadMaxY = 5000.0f;
 
 private:
+    TWeakObjectPtr<class UGunnerTracerComponent> PelletEffects;
     FVector PreviousLocation = FVector::ZeroVector;
 };

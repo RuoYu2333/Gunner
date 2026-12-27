@@ -2,7 +2,9 @@
 
 #include "GunnerHUD.h"
 #include "GunnerSpawner.h"
+#include "GunnerRoute.h"
 #include "GunnerZombie.h"
+#include "PlayerFormation.h"
 
 #include "Camera/CameraActor.h"
 #include "Engine/World.h"
@@ -11,29 +13,67 @@
 #include "Kismet/GameplayStatics.h"
 #include "Kismet/KismetSystemLibrary.h"
 #include "Misc/CommandLine.h"
+#include "Sound/SoundWave.h"
+#include "UObject/ConstructorHelpers.h"
 
 AGunnerGameMode::AGunnerGameMode()
 {
     HUDClass = AGunnerHUD::StaticClass();
+    DefaultPawnClass = nullptr; // 地图已有 BP_PlayerFormation，避免默认球体挡在路上。
     SpawnerClass = AGunnerSpawner::StaticClass();
+    RouteClass = AGunnerRoute::StaticClass();
+    static ConstructorHelpers::FObjectFinder<USoundWave> PulseAsset(TEXT("/Game/Audio/SFX/S_Pulse.S_Pulse"));
+    static ConstructorHelpers::FObjectFinder<USoundWave> CollectAsset(TEXT("/Game/Audio/SFX/S_Collect.S_Collect"));
+    static ConstructorHelpers::FObjectFinder<USoundWave> ImpactAsset(TEXT("/Game/Audio/SFX/S_Break.S_Break"));
+    Pulse = PulseAsset.Object;
+    Collect = CollectAsset.Object;
+    Impact = ImpactAsset.Object;
+}
+
+void AGunnerGameMode::PlayVolley()
+{
+    // 同一次齐射仅播放一声，扩编后响度不随人数相乘。
+    const float Time = GetWorld()->GetTimeSeconds();
+    if (Pulse && VolleyVolume > 0.f && Time >= NextVolley)
+    {
+        NextVolley = Time + FMath::Max(0.f, VolleyCooldown);
+        UGameplayStatics::PlaySound2D(this, Pulse, VolleyVolume, FMath::Max(0.1f, FMath::FRandRange(float(VolleyPitch.X), float(VolleyPitch.Y))));
+    }
+}
+
+void AGunnerGameMode::PlayPickup() const
+{
+    if (Collect && PickupVolume > 0.f)
+    {
+        UGameplayStatics::PlaySound2D(this, Collect, PickupVolume);
+    }
+}
+
+void AGunnerGameMode::PlayImpact(float Volume) const
+{
+    if (Impact && ImpactVolumeScale > 0.f)
+    {
+        UGameplayStatics::PlaySound2D(this, Impact, Volume * ImpactVolumeScale);
+    }
 }
 
 void AGunnerGameMode::BeginPlay()
 {
-    Super::BeginPlay();
-
     SetupCursorAndInput();
 
-    // 显式统一机位：开始界面、战斗、暂停都使用关卡里摆放的相机（CameraActor_1），
-    // 避免不同启动方式（PIE / 独立运行 / 预览模式）下视角不一致
-    if (APlayerController* PC = GetWorld()->GetFirstPlayerController())
+    // 只在运行时布置桥面，地图和相机资产仍可在编辑器独立调整。
+    Route = GetWorld()->SpawnActor<AGunnerRoute>(RouteClass ? RouteClass.Get() : AGunnerRoute::StaticClass());
+    ACameraActor* Camera = Cast<ACameraActor>(UGameplayStatics::GetActorOfClass(this, ACameraActor::StaticClass()));
+    if (Camera)
     {
-        for (TActorIterator<ACameraActor> It(GetWorld()); It; ++It)
+        if (APlayerController* PC = GetWorld()->GetFirstPlayerController())
         {
-            PC->SetViewTarget(*It);
-            UE_LOG(LogTemp, Warning, TEXT("[Gunner] ViewTarget -> %s"), *It->GetName());
-            break;
+            PC->SetViewTarget(Camera);
         }
+    }
+    if (Route)
+    {
+        Route->PrepareBridge(Camera);
     }
 
     // 关卡里已经摆了 Spawner（比如手动放置的蓝图子类）就复用，否则自动创建一个
@@ -56,11 +96,17 @@ void AGunnerGameMode::BeginPlay()
             ClassToSpawn, FVector::ZeroVector, FRotator::ZeroRotator, SpawnParams);
     }
 
+    // 此处触发蓝图的 Event BeginPlay，允许在自动开局前访问路线、设置时间表和绑定事件。
+    Super::BeginPlay();
+
     // 默认停在开始界面，由 HUD 的「开始」按钮调用 StartGame；
     // 刷怪器在非 Playing 阶段不会自动出怪
     if (ShouldAutoStart())
     {
-        StartGame();
+        const bool bFromMenu = UGameplayStatics::HasOption(OptionsString, TEXT("AutoStart"));
+        BeginMatch(bFromMenu ? UGameplayStatics::HasOption(OptionsString, TEXT("Endless")) :
+            FParse::Param(FCommandLine::Get(), TEXT("GunnerEndless")) ||
+            FParse::Param(FCommandLine::Get(), TEXT("GunnerWaveShot")));
     }
 
     UE_LOG(LogTemp, Warning,
@@ -73,6 +119,16 @@ void AGunnerGameMode::BeginPlay()
 
 void AGunnerGameMode::StartGame()
 {
+    BeginMatch(false);
+}
+
+void AGunnerGameMode::StartEndless()
+{
+    BeginMatch(true);
+}
+
+void AGunnerGameMode::BeginMatch(bool bInEndless)
+{
     if (Phase != EGunnerGamePhase::MainMenu)
     {
         return;
@@ -81,13 +137,26 @@ void AGunnerGameMode::StartGame()
     Phase = EGunnerGamePhase::Playing;
     bPlayerDefeated = false;
     Score = 0;
+    Kills = 0;
+    bEndless = bInEndless || !Route;
 
-    // RestartSpawning 会顺带清空旧僵尸并把波次重置到第一波
-    if (Spawner.IsValid())
+    if (!bEndless)
     {
-        Spawner->RestartSpawning();
+        Route->StartRoute(Spawner.Get());
+    }
+    else
+    {
+        if (Route)
+        {
+            Route->StartEndlessSupplies(Spawner.Get());
+        }
+        if (Spawner.IsValid() && Spawner->bAutoStart)
+        {
+            Spawner->RestartSpawning();
+        }
     }
 
+    OnPhaseChanged.Broadcast(Phase);
     UE_LOG(LogTemp, Warning, TEXT("[Gunner] GamePhase -> Playing"));
 }
 
@@ -99,8 +168,14 @@ void AGunnerGameMode::PauseGame()
     }
 
     Phase = EGunnerGamePhase::Paused;
+    if (APlayerFormation* Player = Cast<APlayerFormation>(
+        UGameplayStatics::GetActorOfClass(this, APlayerFormation::StaticClass())))
+    {
+        Player->CancelDrag();
+    }
     UGameplayStatics::SetGamePaused(this, true);
 
+    OnPhaseChanged.Broadcast(Phase);
     UE_LOG(LogTemp, Warning, TEXT("[Gunner] GamePhase -> Paused (paused=%d)"),
         UGameplayStatics::IsGamePaused(this) ? 1 : 0);
 }
@@ -115,6 +190,7 @@ void AGunnerGameMode::ResumeGame()
     Phase = EGunnerGamePhase::Playing;
     UGameplayStatics::SetGamePaused(this, false);
 
+    OnPhaseChanged.Broadcast(Phase);
     UE_LOG(LogTemp, Warning, TEXT("[Gunner] GamePhase -> Playing (resumed)"));
 }
 
@@ -135,7 +211,8 @@ void AGunnerGameMode::RestartGame()
     UE_LOG(LogTemp, Warning, TEXT("[Gunner] RestartGame -> reload %s"), *LevelName);
 
     // 带 AutoStart=1 重载：新关卡的 GameMode 在 BeginPlay 里直接进入 Playing，不再停在开始界面
-    UGameplayStatics::OpenLevel(this, FName(*LevelName), true, TEXT("AutoStart=1"));
+    UGameplayStatics::OpenLevel(this, FName(*LevelName), true,
+        bEndless ? TEXT("AutoStart=1?Endless") : TEXT("AutoStart=1"));
 }
 
 void AGunnerGameMode::ReturnToMainMenu()
@@ -174,7 +251,7 @@ void AGunnerGameMode::QuitGame()
 
 void AGunnerGameMode::NotifyPlayerDefeated()
 {
-    if (bPlayerDefeated)
+    if (bPlayerDefeated || Phase == EGunnerGamePhase::Victory)
     {
         return;
     }
@@ -188,8 +265,21 @@ void AGunnerGameMode::NotifyPlayerDefeated()
         Spawner->StopSpawning();
     }
 
+    OnPhaseChanged.Broadcast(Phase);
     UE_LOG(LogTemp, Warning,
         TEXT("[Gunner] Player defeated -> GameOver score=%d"), Score);
+}
+
+void AGunnerGameMode::FinishRoute()
+{
+    if (Phase == EGunnerGamePhase::Playing && !bEndless)
+    {
+        Phase = EGunnerGamePhase::Victory;
+        OnPhaseChanged.Broadcast(Phase);
+        PlayImpact(.5f);
+        PlayPickup();
+        UE_LOG(LogTemp, Display, TEXT("[Gunner] Victory kills=%d score=%d"), Kills, Score);
+    }
 }
 
 void AGunnerGameMode::NotifyZombieKilled(AGunnerZombie* Zombie)
@@ -202,6 +292,12 @@ void AGunnerGameMode::NotifyZombieKilled(AGunnerZombie* Zombie)
     // 积分按僵尸原型配置结算（Basic 10 / Enhanced 30 / Runner 25 / Titan 50）；未配置时退回 ScorePerKill
     const int32 Points = Zombie ? Zombie->GetScoreValue() : ScorePerKill;
     Score += FMath::Max(0, Points);
+    ++Kills;
+    if (Route && Zombie)
+    {
+        Route->EnemyKilled(Zombie);
+    }
+    OnScoreChanged.Broadcast(Score, Kills);
 
     UE_LOG(LogTemp, Warning,
         TEXT("[Gunner] Zombie %s[%s] killed score=+%d total=%d"),

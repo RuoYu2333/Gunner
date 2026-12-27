@@ -108,6 +108,7 @@ void AGunnerZombie::ApplyArchetype(const FGunnerZombieArchetype& Archetype)
 {
     TypeId = Archetype.TypeId;
     ScoreValue = FMath::Max(0, Archetype.ScoreValue);
+    WeaponDropPercent = FMath::Clamp(Archetype.WeaponDropPercent, 0.f, 100.f);
 
     // 体型：胶囊半高与半径一起缩放，Titan 更大、Runner 更小
     const float SafeScale = FMath::Clamp(Archetype.BodyScale, 0.2f, 4.0f);
@@ -132,10 +133,13 @@ void AGunnerZombie::ApplyArchetype(const FGunnerZombieArchetype& Archetype)
         DeathAnimation = Archetype.DeathAnimation;
     }
 
-    // 基础属性 × 原型倍率
-    Health = FMath::Max(1.0f, BaseHealth * FMath::Max(0.01f, Archetype.HealthMultiplier));
-    MoveSpeed = FMath::Max(0.0f, BaseMoveSpeed * FMath::Max(0.0f, Archetype.MoveSpeedMultiplier));
-    ContactDamage = FMath::Max(0.0f, BaseContactDamage * FMath::Max(0.0f, Archetype.ContactDamageMultiplier));
+    // 从具体蓝图类读取基础属性，运行时切换原型也不会把上一次的倍率重复相乘。
+    const AGunnerZombie* Defaults = GetClass()->GetDefaultObject<AGunnerZombie>();
+    Health = FMath::Max(1.0f, Defaults->Health * FMath::Max(0.01f, Archetype.HealthMultiplier));
+    MoveSpeed = FMath::Max(0.0f, Defaults->MoveSpeed * FMath::Max(0.0f, Archetype.MoveSpeedMultiplier));
+    ContactDamage = FMath::Max(0.0f, Defaults->ContactDamage * FMath::Max(0.0f, Archetype.ContactDamageMultiplier));
+
+    InitialHealth = Health;
 
     // 受击减速也按类型区分：倍率 1 = 不减速
     HitSlowSpeedMultiplier = FMath::Clamp(Archetype.HitSlowSpeedMultiplier, 0.0f, 1.0f);
@@ -154,7 +158,11 @@ void AGunnerZombie::BeginPlay()
 
     // 生命周期按实际推进时间动态计算：极慢的 Titan 也要来得及走到编队，不能在半路被回收
     const float TravelSeconds = 2200.0f / FMath::Max(GetCurrentMoveSpeed(), 1.0f);
-    SetLifeSpan(FMath::Max(25.0f, TravelSeconds + 12.0f));
+    if (!bOnRoute)
+    {
+        SetLifeSpan(FMath::Max(25.0f, TravelSeconds + 12.0f));
+    }
+    InitialHealth = FMath::Max(Health, 1.0f);
 
     UE_LOG(LogTemp, Warning,
         TEXT("[Gunner] Zombie %s[%s] spawned Y=%.0f hp=%.0f speed=%.0f dmg=%.0f score=%d slow=%.2f/%.2fs mesh=%s formation=%s"),
@@ -174,6 +182,15 @@ void AGunnerZombie::BeginPlay()
 void AGunnerZombie::Tick(float DeltaSeconds)
 {
     Super::Tick(DeltaSeconds);
+
+    if (bOnRoute)
+    {
+        const AGunnerGameMode* GM = GetWorld()->GetAuthGameMode<AGunnerGameMode>();
+        if (GM && GM->GetGamePhase() != EGunnerGamePhase::Playing)
+        {
+            return;
+        }
+    }
 
     LogAccumulator += DeltaSeconds;
     const bool bLogTick = LogAccumulator >= 2.0f;
@@ -211,6 +228,12 @@ void AGunnerZombie::Tick(float DeltaSeconds)
                 (IsValid(Target) && Target->IsDefeated()) ? 1 : 0,
                 GetActorLocation().Y);
         }
+        return;
+    }
+
+    if (bOnRoute)
+    {
+        AdvanceOnRoute(Target, DeltaSeconds);
         return;
     }
 
@@ -278,6 +301,52 @@ void AGunnerZombie::Tick(float DeltaSeconds)
     {
         AddActorWorldOffset(FVector(0.0f, -AllowedAdvance, 0.0f), true);
     }
+}
+
+void AGunnerZombie::SetRouteMovement(bool bBoss)
+{
+    bOnRoute = true;
+    bIsBoss = bBoss;
+}
+
+void AGunnerZombie::AdvanceOnRoute(APlayerFormation* Target, float DeltaSeconds)
+{
+    RouteAge += DeltaSeconds;
+    FVector Position = GetActorLocation();
+    const FVector Player = Target->GetActorLocation();
+    const float Gap = Position.Y - Player.Y;
+    if (bIsBoss)
+    {
+        // 前半段横向压制，后半段直冲防线。冲线即失败，不能靠横移跳过首领。
+        Position.X = BossAmplitude * FMath::Sin(RouteAge * BossAngularSpeed);
+        Position.Y -= DeltaSeconds * (Gap > BossApproachDistance ? BossApproachSpeed :
+            RouteAge < BossRushTime ? BossPressureSpeed : BossRushSpeed);
+        if (Gap <= BossBreachDistance)
+        {
+            Target->ReceiveDamage(Target->GetMaxHealth());
+            return;
+        }
+    }
+    else
+    {
+        // 桥面向后滚动。靠近时追踪编队，最后一段锁定冲刺方向，留出横移窗口。
+        Position.Y -= (RouteBaseSpeed + RouteSpeedScale * GetCurrentMoveSpeed()) * DeltaSeconds;
+        if (Gap > ChaseStopDistance && Gap < ChaseStartDistance)
+        {
+            const float Speed = TypeId == TEXT("Runner") ? RunnerChaseSpeed : ChaseSpeed;
+            Position.X = FMath::FInterpConstantTo(Position.X, Player.X, DeltaSeconds, Speed);
+        }
+        if (Position.Y - Player.Y <= ContactDistance)
+        {
+            if (FMath::Abs(Position.X - Player.X) <= Target->GetFrontHalfWidth() + GetBodyRadius() * ContactRadiusScale)
+            {
+                Target->ReceiveDamage(ContactDamage);
+            }
+            Destroy();
+            return;
+        }
+    }
+    SetActorLocation(Position);
 }
 
 void AGunnerZombie::ApplyStatMultipliers(

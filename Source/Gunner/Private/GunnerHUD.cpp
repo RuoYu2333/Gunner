@@ -1,6 +1,10 @@
 #include "GunnerHUD.h"
 
 #include "GunnerGameMode.h"
+#include "GunnerRoute.h"
+#include "GunnerZombie.h"
+#include "CanvasItem.h"
+#include "Fonts/SlateFontInfo.h"
 #include "GunnerSpawner.h"
 #include "PlayerFormation.h"
 
@@ -12,6 +16,14 @@
 #include "Kismet/GameplayStatics.h"
 #include "Misc/CommandLine.h"
 #include "UnrealClient.h"
+
+namespace
+{
+    float HudScale(float W, float H)
+    {
+        return FMath::Min(W/480.f, H/820.f);
+    }
+}
 
 AGunnerHUD::AGunnerHUD()
 {
@@ -67,30 +79,26 @@ AGunnerGameMode* AGunnerHUD::ResolveGameMode()
     return GameMode;
 }
 
-FBox2D AGunnerHUD::GetButtonRect(
-    int32 ButtonIndex, int32 ButtonCount, float ViewWidth, float ViewHeight) const
+FBox2D AGunnerHUD::GetButtonRect(int32 Index, int32 Count, float W, float H) const
 {
-    const float ButtonWidth = 320.0f;
-    const float ButtonHeight = 64.0f;
-    const float Spacing = 18.0f;
+    const float S = HudScale(W, H);
+    const FVector2D Size(308.f * S, 55.f * S);
+    const FVector2D TopLeft(W * .5f - Size.X * .5f,
+        H * .62f + (Index - (Count - 1) * .5f) * 68.f * S - Size.Y * .5f);
+    return FBox2D(TopLeft, TopLeft + Size);
+}
 
-    // 按钮组整体垂直居中在屏幕 62% 处：上方留给标题/分数
-    const int32 SafeCount = FMath::Max(1, ButtonCount);
-    const float BlockHeight = SafeCount * ButtonHeight + (SafeCount - 1) * Spacing;
-    const float StartY = ViewHeight * 0.62f - BlockHeight * 0.5f;
-
-    const float Top = StartY + ButtonIndex * (ButtonHeight + Spacing);
-    const float Left = ViewWidth * 0.5f - ButtonWidth * 0.5f;
-
-    return FBox2D(FVector2D(Left, Top), FVector2D(Left + ButtonWidth, Top + ButtonHeight));
+FBox2D AGunnerHUD::PauseRect(float W, float H) const
+{
+    const float S = HudScale(W, H);
+    const FVector2D TopLeft(W * .5f + 178.f * S, 14.f * S);
+    return FBox2D(TopLeft, TopLeft + FVector2D(48, 48) * S);
 }
 
 void AGunnerHUD::Tick(float DeltaSeconds)
 {
     Super::Tick(DeltaSeconds);
-
     UpdateMenuInput();
-
 #if !UE_BUILD_SHIPPING
     RunDebugPreview();
 #endif
@@ -98,396 +106,539 @@ void AGunnerHUD::Tick(float DeltaSeconds)
 
 void AGunnerHUD::UpdateMenuInput()
 {
-    AGunnerGameMode* GameMode = ResolveGameMode();
+    AGunnerGameMode* GM = ResolveGameMode();
     APlayerController* PC = GetOwningPlayerController();
-    if (!GameMode || !PC)
+    if (!GM || !PC)
     {
         return;
     }
-
-    const EGunnerGamePhase Phase = GameMode->GetGamePhase();
-
-    // 暂停切换键：PC 上是 F 键，Android 上是系统返回键（AKEYCODE_BACK 在输入层映射为 EKeys::Android_Back）
+    int32 W = 0, H = 0;
+    PC->GetViewportSize(W, H);
+    float X = 0.f, Y = 0.f;
+    bool bTouch = false;
+    PC->GetInputTouchState(ETouchIndex::Touch1, X, Y, bTouch);
+    const bool bPointer = bTouch || PC->GetMousePosition(X, Y);
+    const bool bDown = bTouch || PC->IsInputKeyDown(EKeys::LeftMouseButton);
+    const bool bClick = bDown && !bMouseWasDown && bPointer;
+    bMouseWasDown = bDown;
+    const FVector2D Point(X, Y);
+    const EGunnerGamePhase Phase = GM->GetGamePhase();
+    const bool bPaused = Phase == EGunnerGamePhase::Paused;
+    const bool bMenu = Phase == EGunnerGamePhase::MainMenu;
+    const bool bToggle = PC->WasInputKeyJustPressed(EKeys::F)
 #if PLATFORM_ANDROID
-    const bool bPauseTogglePressed = PC->WasInputKeyJustPressed(EKeys::Android_Back);
-#else
-    const bool bPauseTogglePressed = PC->WasInputKeyJustPressed(EKeys::F);
+        || PC->WasInputKeyJustPressed(EKeys::Android_Back)
 #endif
+        ;
 
-    // 战斗中按暂停键进入暂停，暂停中再按一次继续
-    if (bPauseTogglePressed)
-    {
-        if (Phase == EGunnerGamePhase::Playing)
-        {
-            // 同步左键状态：按住鼠标/手指拖拽时按暂停键，不能被当成一次菜单点击
-            bMouseWasDown = PC->IsInputKeyDown(EKeys::LeftMouseButton);
-            GameMode->PauseGame();
-            return;
-        }
-        if (Phase == EGunnerGamePhase::Paused)
-        {
-            bMouseWasDown = PC->IsInputKeyDown(EKeys::LeftMouseButton);
-            GameMode->ResumeGame();
-            return;
-        }
-    }
-
-    // 战斗阶段没有菜单按钮，同时复位按键状态，避免点击「开始」的那一下穿透到下一阶段
+    HoveredButton = EMenuButton::None;
     if (Phase == EGunnerGamePhase::Playing)
     {
-        HoveredButton = EMenuButton::None;
-        bMouseWasDown = false;
+        if (bToggle || (bClick && PauseRect(W, H).IsInside(Point)))
+        {
+            GM->PauseGame();
+        }
+        return;
+    }
+    if (bPaused && bToggle)
+    {
+        GM->ResumeGame();
         return;
     }
 
-    const int32 ButtonCount = Phase == EGunnerGamePhase::Paused ? 3 : 2;
-
-    int32 ViewWidth = 0;
-    int32 ViewHeight = 0;
-    PC->GetViewportSize(ViewWidth, ViewHeight);
-
-    float MouseX = 0.0f;
-    float MouseY = 0.0f;
-    const bool bHasMouse = PC->GetMousePosition(MouseX, MouseY);
-
-    const bool bMouseDown = PC->IsInputKeyDown(EKeys::LeftMouseButton);
-    const bool bClicked = bMouseDown && !bMouseWasDown;
-    bMouseWasDown = bMouseDown;
-
-    // 命中测试：鼠标当前悬停在哪个按钮上
-    EMenuButton NewHovered = EMenuButton::None;
-    if (bHasMouse && ViewWidth > 0 && ViewHeight > 0)
+    const int32 Count = (bPaused || bMenu) ? 3 : 2;
+    if (bPointer && W > 0 && H > 0)
     {
-        const FVector2D MousePosition(MouseX, MouseY);
-        for (int32 Index = 0; Index < ButtonCount; ++Index)
+        for (int32 i = 0; i < Count; ++i)
         {
-            if (GetButtonRect(Index, ButtonCount, ViewWidth, ViewHeight).IsInside(MousePosition))
+            if (GetButtonRect(i, Count, W, H).IsInside(Point))
             {
-                NewHovered = static_cast<EMenuButton>(Index + 1);
+                HoveredButton = static_cast<EMenuButton>(i + 1);
                 break;
             }
         }
     }
-    HoveredButton = NewHovered;
+    EMenuButton Action = bClick ? HoveredButton : EMenuButton::None;
+    if (PC->WasInputKeyJustPressed(EKeys::SpaceBar) || PC->WasInputKeyJustPressed(EKeys::Enter))
+    {
+        Action = EMenuButton::Primary;
+    }
+    if (PC->WasInputKeyJustPressed(EKeys::R) && !bMenu)
+    {
+        Action = bPaused ? EMenuButton::Secondary : EMenuButton::Primary;
+    }
+    if (Action == EMenuButton::Primary)
+    {
+        if (bMenu) GM->StartGame();
+        else if (bPaused) GM->ResumeGame();
+        else GM->RestartGame();
+    }
+    else if (Action == EMenuButton::Secondary)
+    {
+        if (bMenu) GM->StartEndless();
+        else if (bPaused) GM->RestartGame();
+        else GM->ReturnToMainMenu();
+    }
+    else if (Action == EMenuButton::Tertiary)
+    {
+        if (bMenu) GM->QuitGame();
+        else GM->ReturnToMainMenu();
+    }
+}
 
-    bool bActivatePrimary = false;
-    bool bActivateSecondary = false;
-    bool bActivateTertiary = false;
-
-    if (bClicked)
+void AGunnerHUD::TextAt(const FString& Label, float X, float Y, float Size, FLinearColor Color, bool bBold)
+{
+    if (Label.IsEmpty() || !GEngine || !GEngine->GetLargeFont())
     {
-        switch (HoveredButton)
-        {
-        case EMenuButton::Primary:   bActivatePrimary = true;   break;
-        case EMenuButton::Secondary: bActivateSecondary = true; break;
-        case EMenuButton::Tertiary:  bActivateTertiary = true;  break;
-        default: break;
-        }
+        return;
     }
-
-    // 键盘快捷键：Enter / Space 触发主按钮；R 重开；暂停键（PC: F / Android: 返回）已在上面处理
-    if (PC->WasInputKeyJustPressed(EKeys::Enter) || PC->WasInputKeyJustPressed(EKeys::SpaceBar))
+    FSlateFontInfo Info(GEngine->GetLargeFont(), FMath::Max(7.f, FMath::RoundToFloat(Size * .75f)),
+        bBold ? TEXT("Bold") : TEXT("Regular"));
+    FCanvasTextItem Item(FVector2D(X, Y), FText::FromString(Label), Info, Color);
+    Item.bCentreX = Item.bCentreY = true;
+    if (Size > 22.f && Color != Ink)
     {
-        bActivatePrimary = true;
+        Item.EnableShadow(FLinearColor(0.004f, 0.01f, 0.025f, .6f), FVector2D(1, 2));
     }
-    if (PC->WasInputKeyJustPressed(EKeys::R))
-    {
-        if (Phase == EGunnerGamePhase::GameOver)
-        {
-            bActivatePrimary = true;
-        }
-        else if (Phase == EGunnerGamePhase::Paused)
-        {
-            bActivateSecondary = true;
-        }
-    }
-
-    if (bActivatePrimary)
-    {
-        if (Phase == EGunnerGamePhase::MainMenu)
-        {
-            GameMode->StartGame();
-        }
-        else if (Phase == EGunnerGamePhase::GameOver)
-        {
-            GameMode->RestartGame();
-        }
-        else if (Phase == EGunnerGamePhase::Paused)
-        {
-            GameMode->ResumeGame();
-        }
-    }
-    else if (bActivateSecondary)
-    {
-        if (Phase == EGunnerGamePhase::Paused)
-        {
-            GameMode->RestartGame();
-        }
-        else if (Phase == EGunnerGamePhase::GameOver)
-        {
-            // 结算界面的退出返回开始菜单，不直接关程序
-            GameMode->ReturnToMainMenu();
-        }
-        else
-        {
-            // 开始界面的退出才真正退出程序
-            GameMode->QuitGame();
-        }
-    }
-    else if (bActivateTertiary && Phase == EGunnerGamePhase::Paused)
-    {
-        GameMode->ReturnToMainMenu();
-    }
+    Canvas->DrawItem(Item);
 }
 
 void AGunnerHUD::DrawHUD()
 {
     Super::DrawHUD();
-
-    if (!Canvas)
+    AGunnerGameMode* GM = ResolveGameMode();
+    if (!Canvas || !GM || Canvas->SizeX <= 0 || Canvas->SizeY <= 0)
     {
         return;
     }
-
-    AGunnerGameMode* GameMode = ResolveGameMode();
-    UFont* Font = GEngine ? GEngine->GetLargeFont() : nullptr;
-    const float ViewWidth = static_cast<float>(Canvas->SizeX);
-    const float ViewHeight = static_cast<float>(Canvas->SizeY);
-
-    if (GameMode && GameMode->GetGamePhase() == EGunnerGamePhase::MainMenu)
+    const float W = Canvas->SizeX;
+    const float H = Canvas->SizeY;
+    Unit = HudScale(W, H);
+    if (GM->GetGamePhase() != EGunnerGamePhase::MainMenu)
     {
-        DrawMainMenu(ViewWidth, ViewHeight, Font, GameMode);
-        return;
+        DrawStatus(W, H, GM);
     }
-
-    if (GameMode && GameMode->GetGamePhase() == EGunnerGamePhase::GameOver)
+    if (GM->GetGamePhase() != EGunnerGamePhase::Playing)
     {
-        DrawGameOver(ViewWidth, ViewHeight, Font, GameMode);
-        return;
+        DrawMenu(W, H, GM);
     }
-
-    if (GameMode && GameMode->GetGamePhase() == EGunnerGamePhase::Paused)
-    {
-        // 暂停时保留战斗 HUD 作为背景，再叠暂停遮罩与按钮
-        DrawPlayingHud(ViewWidth, ViewHeight, Font, GameMode);
-        DrawPauseMenu(ViewWidth, ViewHeight, Font, GameMode);
-        return;
-    }
-
-    DrawPlayingHud(ViewWidth, ViewHeight, Font, GameMode);
 }
 
-void AGunnerHUD::DrawMainMenu(
-    float ViewWidth, float ViewHeight, UFont* Font, AGunnerGameMode* GameMode)
+void AGunnerHUD::DrawMenu(float W, float H, AGunnerGameMode* GM)
 {
-    // 半透明遮罩，透出后面的场景
-    DrawRect(FLinearColor(0.02f, 0.02f, 0.03f, 0.72f), 0.0f, 0.0f, ViewWidth, ViewHeight);
+    const float X = W * .5f;
+    const float S = Unit;
+    const EGunnerGamePhase Phase = GM->GetGamePhase();
+    const bool bMenu = Phase == EGunnerGamePhase::MainMenu;
+    const bool bPause = Phase == EGunnerGamePhase::Paused;
+    const bool bWin = Phase == EGunnerGamePhase::Victory;
+    const FLinearColor Accent = (bWin || bMenu) ? Gold : bPause ? Mint : Coral;
+    DrawRect(FLinearColor(.005f, .023f, .047f, .68f), 0, 0, W, H);
+    const float Mid = H * .35f;
+    const float Top = Mid - 117*S;
+    const float Bottom = GetButtonRect(2, 3, W, H).Max.Y + 28*S;
 
-    const float CenterX = ViewWidth * 0.5f;
-
-    if (Font)
+    DrawRect(FLinearColor(.007f, .025f, .052f, .89f), X-182*S, Top, 364*S, Bottom-Top);
+    DrawRect(Accent, X-182*S, Top, 364*S, 4*S);
+    TextAt(bMenu ? TEXT("0 1    /    H A R B O R    R U N") : GM->IsEndless() ? TEXT("ENDLESS") : TEXT("HARBOR RUN"),
+        X, Mid-81*S, 14*S, Accent);
+    TextAt(bMenu ? TEXT("GUNNER") : bPause ? TEXT("已暂停") : bWin ? TEXT("突围成功") : TEXT("防线失守"),
+        X, Mid-27*S, (bMenu ? 65.f : 43.f)*S, Paper);
+    FString Line1, Line2;
+    if (bMenu || bPause)
     {
-        float TextWidth = 0.0f;
-        float TextHeight = 0.0f;
-
-        const FString Title(TEXT("GUNNER"));
-        GetTextSize(Title, TextWidth, TextHeight, Font, 3.4f);
-        DrawText(Title, FLinearColor(0.95f, 0.82f, 0.25f, 1.0f),
-            CenterX - TextWidth * 0.5f, ViewHeight * 0.20f, Font, 3.4f);
-
-        const FString Subtitle(TEXT("DRAG TO DODGE  -  AUTO FIRE"));
-        GetTextSize(Subtitle, TextWidth, TextHeight, Font, 1.0f);
-        DrawText(Subtitle, FLinearColor(0.85f, 0.85f, 0.85f, 1.0f),
-            CenterX - TextWidth * 0.5f, ViewHeight * 0.20f + 82.0f, Font, 1.0f);
-    }
-
-    DrawButton(GetButtonRect(0, 2, ViewWidth, ViewHeight), TEXT("START"),
-        HoveredButton == EMenuButton::Primary, Font, 1.4f);
-    DrawButton(GetButtonRect(1, 2, ViewWidth, ViewHeight), TEXT("QUIT"),
-        HoveredButton == EMenuButton::Secondary, Font, 1.4f);
-}
-
-void AGunnerHUD::DrawPauseMenu(
-    float ViewWidth, float ViewHeight, UFont* Font, AGunnerGameMode* GameMode)
-{
-    DrawRect(FLinearColor(0.02f, 0.02f, 0.03f, 0.65f), 0.0f, 0.0f, ViewWidth, ViewHeight);
-
-    const float CenterX = ViewWidth * 0.5f;
-
-    if (Font)
-    {
-        float TextWidth = 0.0f;
-        float TextHeight = 0.0f;
-
-        const FString Title(TEXT("PAUSED"));
-        GetTextSize(Title, TextWidth, TextHeight, Font, 3.0f);
-        DrawText(Title, FLinearColor(0.95f, 0.82f, 0.25f, 1.0f),
-            CenterX - TextWidth * 0.5f, ViewHeight * 0.20f, Font, 3.0f);
-
-        // 与暂停切换键保持一致的提示文案
 #if PLATFORM_ANDROID
-        const FString Hint(TEXT("BACK TO RESUME"));
+        Line1 = TEXT("左右滑动移动，队员自动射击");
 #else
-        const FString Hint(TEXT("F TO RESUME"));
+        Line1 = TEXT("左右拖动或按 A / D 移动，自动射击");
 #endif
-        GetTextSize(Hint, TextWidth, TextHeight, Font, 0.95f);
-        DrawText(Hint, FLinearColor(0.85f, 0.85f, 0.85f, 0.9f),
-            CenterX - TextWidth * 0.5f, ViewHeight * 0.20f + 76.0f, Font, 0.95f);
+        Line2 = GM->IsEndless() ? TEXT("集火数字门增员，接住紫色标记升级武器") :
+            TEXT("射击数字门增员，打破物资桶后靠近拾取");
     }
-
-    DrawButton(GetButtonRect(0, 3, ViewWidth, ViewHeight), TEXT("RESUME"),
-        HoveredButton == EMenuButton::Primary, Font, 1.4f);
-    DrawButton(GetButtonRect(1, 3, ViewWidth, ViewHeight), TEXT("RESTART"),
-        HoveredButton == EMenuButton::Secondary, Font, 1.4f);
-    DrawButton(GetButtonRect(2, 3, ViewWidth, ViewHeight), TEXT("QUIT TO MENU"),
-        HoveredButton == EMenuButton::Tertiary, Font, 1.2f);
-}
-
-void AGunnerHUD::DrawGameOver(
-    float ViewWidth, float ViewHeight, UFont* Font, AGunnerGameMode* GameMode)
-{
-    DrawRect(FLinearColor(0.02f, 0.02f, 0.03f, 0.75f), 0.0f, 0.0f, ViewWidth, ViewHeight);
-
-    const float CenterX = ViewWidth * 0.5f;
-    const int32 Score = GameMode ? GameMode->GetScore() : 0;
-
-    if (Font)
+    else
     {
-        float TextWidth = 0.0f;
-        float TextHeight = 0.0f;
-
-        const FString Title(TEXT("GAME OVER"));
-        GetTextSize(Title, TextWidth, TextHeight, Font, 3.0f);
-        DrawText(Title, FLinearColor(0.95f, 0.25f, 0.2f, 1.0f),
-            CenterX - TextWidth * 0.5f, ViewHeight * 0.18f, Font, 3.0f);
-
-        const FString ScoreText = FString::Printf(TEXT("SCORE  %d"), Score);
-        GetTextSize(ScoreText, TextWidth, TextHeight, Font, 1.9f);
-        DrawText(ScoreText, FLinearColor(1.0f, 0.85f, 0.3f, 1.0f),
-            CenterX - TextWidth * 0.5f, ViewHeight * 0.18f + 100.0f, Font, 1.9f);
-    }
-
-    DrawButton(GetButtonRect(0, 2, ViewWidth, ViewHeight), TEXT("RESTART"),
-        HoveredButton == EMenuButton::Primary, Font, 1.4f);
-    DrawButton(GetButtonRect(1, 2, ViewWidth, ViewHeight), TEXT("QUIT TO MENU"),
-        HoveredButton == EMenuButton::Secondary, Font, 1.2f);
-}
-
-void AGunnerHUD::DrawPlayingHud(
-    float ViewWidth, float ViewHeight, UFont* Font, AGunnerGameMode* GameMode)
-{
-    APlayerFormation* Formation = ResolvePlayerFormation();
-    if (!Formation)
-    {
-        return;
-    }
-
-    const float MaxHealth = FMath::Max(1.0f, Formation->GetMaxHealth());
-    const float HealthRatio = FMath::Clamp(Formation->GetHealth() / MaxHealth, 0.0f, 1.0f);
-
-    const float BarWidth = 320.0f;
-    const float BarHeight = 18.0f;
-    const float BarX = ViewWidth * 0.5f - BarWidth * 0.5f;
-    const float BarY = 40.0f;
-
-    // 背景槽
-    DrawRect(FLinearColor(0.05f, 0.05f, 0.05f, 0.75f),
-        BarX - 2.0f, BarY - 2.0f, BarWidth + 4.0f, BarHeight + 4.0f);
-
-    // 当前血量
-    DrawRect(FLinearColor(0.85f, 0.15f, 0.12f, 0.95f),
-        BarX, BarY, BarWidth * HealthRatio, BarHeight);
-
-    if (Font)
-    {
-        const FString HealthText = FString::Printf(
-            TEXT("HP  %.0f / %.0f"),
-            Formation->GetHealth(),
-            MaxHealth);
-
-        DrawText(HealthText, FLinearColor::White,
-            BarX, BarY + BarHeight + 8.0f, Font, 1.1f);
-
-        // 当前得分（右上角）
-        if (GameMode)
+        Line1 = FString::Printf(TEXT("得分  %06d     击杀  %d"), GM->GetScore(), GM->GetKills());
+        if (GM->IsEndless() && GM->GetSpawner())
         {
-            const FString ScoreText = FString::Printf(TEXT("SCORE  %d"), GameMode->GetScore());
-            float TextWidth = 0.0f;
-            float TextHeight = 0.0f;
-            GetTextSize(ScoreText, TextWidth, TextHeight, Font, 1.1f);
-            DrawText(ScoreText, FLinearColor(1.0f, 0.85f, 0.3f, 1.0f),
-                ViewWidth - TextWidth - 24.0f, 24.0f, Font, 1.1f);
+            Line1 = FString::Printf(TEXT("第 %d 波    %s"), GM->GetSpawner()->GetCurrentWaveIndex()+1, *Line1);
         }
+        Line2 = bWin ? TEXT("巨型感染者已消灭，桥面安全") :
+            GM->IsEndless() ? TEXT("优先消灭靠近防线的目标") : TEXT("横移避开感染者，保存队伍火力");
     }
+    TextAt(Line1, X, Mid+32*S, 17*S, Paper);
+    TextAt(Line2, X, Mid+60*S, 15*S, Muted, false);
 
-    // 波次与存活僵尸数（左上角）
-    if (AGunnerSpawner* Spawner = ResolveSpawner())
+    const int32 Count = bMenu || bPause ? 3 : 2;
+    const TCHAR* Labels[] = {
+        bMenu ? TEXT("公路突围") : bPause ? TEXT("继续战斗") : TEXT("再来一局"),
+        bMenu ? TEXT("无尽防线") : bPause ? TEXT("重新开始") : TEXT("返回主菜单"),
+        bMenu ? TEXT("退出游戏") : TEXT("返回主菜单")
+    };
+    for (int32 i = 0; i < Count; ++i)
     {
-        const int32 WaveCount = Spawner->GetWaveCount();
-        if (WaveCount > 0 && Font)
+        const FBox2D B = GetButtonRect(i, Count, W, H);
+        const bool bHover = static_cast<int32>(HoveredButton) == i+1;
+        const bool bPrimary = i == 0;
+        const FVector2D Size = B.GetSize();
+        DrawRect(bHover ? Paper : bPrimary ? Gold : Border, B.Min.X, B.Min.Y, Size.X, Size.Y);
+        const float Inset = 2*S;
+        DrawRect(bPrimary ? (bHover ? Paper : Gold) : (bHover ? Border : Panel),
+            B.Min.X+Inset, B.Min.Y+Inset, Size.X-2*Inset, Size.Y-2*Inset);
+        TextAt(Labels[i], X, B.GetCenter().Y, (bPrimary ? 22.f : 18.f)*S, bPrimary ? Ink : Paper);
+        if (bPrimary)
         {
-            FString WaveText;
-            if (Spawner->IsSpawning())
+            for (int32 k = 0; k < 2; ++k)
             {
-                WaveText = FString::Printf(
-                    TEXT("WAVE %d / %d    ALIVE %d"),
-                    Spawner->GetCurrentWaveIndex() + 1,
-                    WaveCount,
-                    Spawner->GetAliveZombieCount());
-            }
-            else if (Spawner->GetCurrentWaveIndex() >= 0)
-            {
-                WaveText = TEXT("ALL WAVES CLEARED");
-            }
-
-            if (!WaveText.IsEmpty())
-            {
-                DrawText(WaveText, FLinearColor::White, 24.0f, 24.0f, Font, 1.1f);
+                const float ArrowX = B.Max.X - (32.f - k*8.f)*S;
+                DrawLine(ArrowX, B.GetCenter().Y-6*S, ArrowX+5*S, B.GetCenter().Y, Ink, 3*S);
+                DrawLine(ArrowX, B.GetCenter().Y+6*S, ArrowX+5*S, B.GetCenter().Y, Ink, 3*S);
             }
         }
     }
 }
 
-void AGunnerHUD::DrawButton(
-    const FBox2D& Rect, const FString& Label, bool bHovered, UFont* Font, float FontScale)
+void AGunnerHUD::DrawObjects(AGunnerRoute* Road, APlayerFormation* Squad)
 {
-    const FVector2D Min = Rect.Min;
-    const FVector2D Max = Rect.Max;
+    const float S = Unit;
+    PickupLabels.Reset();
+    const float PlayerX = Squad->GetActorLocation().X;
+    const TArray<FRouteRow>& Rows = Road->GetRows();
+    for (int32 i = Rows.Num()-1; i >= 0; --i)
+    {
+        const FRouteRow& Row = Rows[i];
+        for (int32 Side = 0; Side < 2; ++Side)
+        {
+            const float X = Side == 0 ? Row.Layout.Lane : -Row.Layout.Lane;
+            const FRouteSide& Choice = Side == 0 ? Row.Left : Row.Right;
+            const FVector Feet(X, Row.Y, Road->GetFloor());
+            const FVector P = Project(Feet);
+            const FVector High = Project(Feet + FVector(0, 0, 245));
+            const bool bChosen = (PlayerX > 0.f) == (Side == 0) && Row.Covers(PlayerX, Squad->GetFrontHalfWidth() * Row.Layout.PickupWidthScale);
+            const bool bFlash = Choice.FlashUntil > Road->GetElapsed();
+            if (Choice.IsGate())
+            {
+                const float W = FMath::Abs(Project(Feet + FVector(Row.Layout.GatePostOffset()-5.f,0,0)).X-P.X)*2;
+                const float H = FMath::Max(float(P.Y-High.Y), 42.f*S);
+                const float Left = P.X - W/2;
+                const float Top = P.Y - H;
+                const int32 Gain = Choice.UncappedResult(1) - 1;
+                FLinearColor Color = Gain > 0 ? PositiveGate : Gain < 0 ? Coral : Border;
+                FLinearColor Glass = Color * (bFlash ? 1.4f : .65f);
+                Glass.A = .67f;
+                PickupLabels.Emplace(FVector2D(Left, Top), FVector2D(Left+W, Top+H));
+                DrawRect(Glass, Left, Top, W, H);
+                DrawRect(Color, Left, Top, W, 4*S);
+                DrawRect(Color, Left, Top + H-5*S, W, 5*S);
+                if (bChosen)
+                {
+                    DrawRect(Paper, Left, Top+H, W, 3*S);
+                }
+                const FString Number = Choice.Reward == ERouteReward::Multiply ?
+                    FString::Printf(TEXT("×%d"), Choice.Value) : FString::Printf(TEXT("%+d"), Choice.Value);
+                TextAt(Number, P.X, Top+H*.46f, FMath::Min(H*.7f, 42*S) * (bFlash ? 1.1f : 1.f), Paper);
+                if (!Squad->IsOnRoute() && Top > 116*S)
+                {
+                    const FString Ceiling = Choice.Reward == ERouteReward::Multiply ?
+                        FString::Printf(TEXT("最高 ×%d"), Choice.Limit) : FString::Printf(TEXT("最高 %+d"), Choice.Limit);
+                    const float BadgeWidth = FMath::Min(W, 88*S);
+                    PickupLabels.Emplace(FVector2D(P.X-BadgeWidth*.5f, Top-25*S), FVector2D(P.X+BadgeWidth*.5f, Top));
+                    DrawRect(Ink, P.X-BadgeWidth*.5f, Top-25*S, BadgeWidth, 25*S);
+                    TextAt(Ceiling, P.X, Top-13*S, 14*S, Gold);
+                }
+                if (!Choice.IsReady() && Choice.ShotsPerStep > 12)
+                {
+                    const float Fraction = float(Choice.Hits) / Choice.ShotsPerStep;
+                    DrawRect(Panel, P.X-W*.325f, P.Y-10*S, W*.65f, 3*S);
+                    DrawRect(Gold, P.X-W*.325f, P.Y-10*S, W*.65f * Fraction, 3*S);
+                }
+                else if (!Choice.IsReady() && Choice.ShotsPerStep > 1)
+                {
+                    const float Length = (W*.65f) / Choice.ShotsPerStep;
+                    for (int32 j = 0; j < Choice.ShotsPerStep; ++j)
+                    {
+                        DrawRect(j < Choice.Hits ? Gold : Panel, P.X-W*.325f+j*Length, P.Y-10*S, FMath::Max(Length*.65f, Length-2*S), 3*S);
+                    }
+                }
+            }
+            else
+            {
+                const bool bOpen = Choice.IsReady();
+                const float Y = bOpen ? P.Y-30*S : FMath::Max(float(High.Y)-12*S, 96*S);
+                if (P.Y < 124*S)
+                {
+                    continue;
+                }
+                const bool bMaxWeapon = Choice.Reward == ERouteReward::Weapon && Squad->GetWeaponType() == EGunnerWeapon::Cannon;
+                const FLinearColor Badge = Choice.Reward == ERouteReward::Medkit ? Mint :
+                    Choice.Reward == ERouteReward::Weapon && !bMaxWeapon ? UpgradeColor : Gold;
+                const float Width = FMath::Clamp(float(FMath::Abs(P.X-Canvas->SizeX*.5f)*1.32), 54*S, 78*S);
+                PickupLabels.Emplace(FVector2D(P.X-Width*.5f, Y-13*S), FVector2D(P.X+Width*.5f, Y+14*S));
+                DrawRect(bOpen ? Badge : Ink, P.X-Width*.5f, Y-13*S, Width, 26*S);
+                DrawRect(Badge, P.X-Width*.5f, Y+12*S, Width, 2*S);
+                TextAt(bMaxWeapon ? TEXT("威力") : Choice.Label(), P.X, Y, 16*S, bOpen ? Ink : Badge);
+                if (bOpen)
+                {
+                    const float Age = Road->GetElapsed() - Choice.FlashUntil + Road->HitFlashDuration;
+                    if (Age < .4f)
+                    {
+                        FLinearColor Spark = Gold;
+                        Spark.A = 1.f - Age / .4f;
+                        for (int32 Ray = 0; Ray < 12; ++Ray)
+                        {
+                            const float A = Ray * PI / 6.f;
+                            const FVector2D Direction(FMath::Cos(A), FMath::Sin(A));
+                            const FVector2D Start = FVector2D(P.X, Y) + Direction * (S*(20.f + Age*135.f));
+                            const FVector2D End = Start + Direction * (S*12.f*Spark.A);
+                            DrawLine(Start.X, Start.Y, End.X, End.Y, Spark, S*3.f);
+                        }
+                    }
+                    const float Lift = 3*S*FMath::Sin(Road->GetElapsed()*9.f);
+                    DrawLine(P.X-9*S, Y+19*S+Lift, P.X, Y+26*S+Lift, Badge, 4*S);
+                    DrawLine(P.X+9*S, Y+19*S+Lift, P.X, Y+26*S+Lift, Badge, 4*S);
+                }
+                else
+                {
+                    TextAt(FString::FromInt(Choice.Value), P.X, (P.Y+High.Y)*.5f,
+                        (bFlash ? 32.f : 26.f)*S, bFlash ? Gold : Paper);
+                }
+                if (bChosen)
+                {
+                    DrawRect(Paper, P.X-Width*.35f, P.Y+3*S, Width*.7f, 3*S);
+                }
+            }
+        }
+    }
+}
 
-    const FLinearColor BorderColor = bHovered
-        ? FLinearColor(1.0f, 0.82f, 0.25f, 1.0f)
-        : FLinearColor(0.55f, 0.55f, 0.6f, 0.9f);
-    const FLinearColor FillColor = bHovered
-        ? FLinearColor(0.28f, 0.14f, 0.08f, 0.95f)
-        : FLinearColor(0.08f, 0.08f, 0.1f, 0.9f);
+void AGunnerHUD::DrawWeaponDrops(AGunnerRoute* Road, APlayerFormation* Squad)
+{
+    const float S = Unit;
+    for (const auto& Drop : Road->GetDrops())
+    {
+        const FVector Location = Drop.Position(Road->GetPickupY());
+        const FVector P = Project(Location);
+        const FVector Feet = Project(FVector(Location.X, Location.Y, Road->GetFloor()));
+        const float X = P.X;
+        const float Y = FMath::Max(float(P.Y), 145.f * S);
+        const bool bReady = Road->CanCatch(Location.X);
+        const float Bob = FMath::Sin(Drop.Age * 7.f);
+        const FLinearColor Violet(.32f, .035f, .88f);
+        const FLinearColor Edge = bReady ? Mint : UpgradeColor;
+        // 落点高亮随编队横移切换，双箭头与物资桶的文字标记分开。
+        const float R = (21.f + Bob) * S;
+        const float Landing = FMath::Max(float(Feet.Y), Y + R + 7*S);
+        DrawRect(Ink, X-27*S, Landing-3*S, 54*S, 7*S);
+        DrawRect(Edge, X-24*S, Landing-S, 48*S, 3*S);
+        auto Diamond = [&](float Radius, FLinearColor Color)
+        {
+            const float Half = Radius * .707107f;
+            FCanvasTileItem Tile(FVector2D(X-Half, Y-Half), FVector2D(2*Half, 2*Half), Color);
+            Tile.PivotPoint = FVector2D(.5, .5);
+            Tile.Rotation = FRotator(0, 45, 0);
+            Canvas->DrawItem(Tile);
+        };
+        Diamond(R + 4*S, Ink);
+        Diamond(R + 2*S, Edge);
+        Diamond(R - S, Violet);
+        for (float Sign : {-1.f, 1.f})
+        {
+            const float SparkX = X + Sign * (R + (10 + Bob * 3) * S);
+            DrawRect(Paper, SparkX-S, Y-4*S, 2*S, 8*S);
+            DrawRect(Paper, SparkX-4*S, Y-S, 8*S, 2*S);
+        }
+        for (int32 i = 0; i < 2; ++i)
+        {
+            const float H = Y + (i*9 - 2 + Bob * 2)*S;
+            DrawLine(X-9*S, H, X, H-7*S, Paper, 4*S);
+            DrawLine(X, H-7*S, X+9*S, H, Paper, 4*S);
+        }
+        // 保持拾取坐标不动。优先上方，再向桥中线一侧、外侧和下方寻找空位。
+        const float Inward = X < Canvas->SizeX * .5f ? 1.f : -1.f;
+        const FVector2D Half(40*S, 11*S);
+        const FVector2D Positions[] = {
+            {X, Y-42*S}, {X+Inward*82*S, Y}, {X-Inward*82*S, Y}, {X, Landing+20*S}
+        };
+        for (const FVector2D& At : Positions)
+        {
+            const FBox2D Box(At-Half, At+Half);
+            if (Box.Min.X < 4*S || Box.Max.X > Canvas->SizeX-4*S || Box.Min.Y < 85*S ||
+                Box.Max.Y > Canvas->SizeY-52*S || PickupLabels.ContainsByPredicate(
+                    [&](const FBox2D& Other) { return Other.ExpandBy(4*S).Intersect(Box); }))
+            {
+                continue;
+            }
+            PickupLabels.Add(Box);
+            DrawRect(Ink, Box.Min.X, Box.Min.Y, 80*S, 22*S);
+            DrawRect(Edge, Box.Min.X, Box.Max.Y-S, 80*S, 2*S);
+            TextAt(Squad->GetWeaponType() == EGunnerWeapon::Cannon ? TEXT("威力 +1") : TEXT("武器升级"),
+                At.X, At.Y, 14*S, Paper);
+            break;
+        }
+    }
+}
 
-    // 2px 描边 + 内部填充
-    DrawRect(BorderColor, Min.X, Min.Y, Max.X - Min.X, Max.Y - Min.Y);
-    DrawRect(FillColor, Min.X + 2.0f, Min.Y + 2.0f,
-        Max.X - Min.X - 4.0f, Max.Y - Min.Y - 4.0f);
+void AGunnerHUD::DrawStatus(float W, float H, AGunnerGameMode* GM)
+{
+    APlayerFormation* Squad = ResolvePlayerFormation();
+    if (!Squad)
+    {
+        return;
+    }
+    const float S = Unit;
+    const float X = W*.5f;
+    AGunnerRoute* Road = GM->GetRoute();
+    if (Road)
+    {
+        DrawObjects(Road, Squad);
+        DrawWeaponDrops(Road, Squad);
+    }
 
-    if (!Font)
+    const float DamageFlash = DamageFlashSeconds > 0.f ?
+        FMath::Max(0.f, 1.f - (GetWorld()->GetTimeSeconds() - Squad->GetLastDamageTime()) / DamageFlashSeconds) : 0.f;
+    if (DamageFlash > 0.f)
+    {
+        DrawRect(FLinearColor(1.f, .04f, .02f, DamageFlash*DamageFlashOpacity), 0.f, 0.f, W, H);
+    }
+    // 顶部为战斗信息和进度，留空底部用于拖拽。
+    DrawRect(Ink, X-226*S, 14*S, 397*S, 67*S);
+    DrawRect(Panel, X-226*S, 14*S, 397*S, 38*S);
+    DrawRect(Mint, X-226*S, 14*S, 4*S, 38*S);
+    const float HP = Squad->GetHealth() / FMath::Max(Squad->GetMaxHealth(), 1.f);
+    TextAt(FString::Printf(TEXT("HP  %.0f"), Squad->GetHealth()), X-175*S, 30*S, 16*S, Paper);
+    DrawRect(Border, X-210*S, 44*S, 70*S, 4*S);
+    DrawRect(HP > LowHealthFraction ? Mint : Coral, X-210*S, 44*S, 70*HP*S, 4*S);
+    TextAt(FString::Printf(TEXT("队员  %02d"), Squad->GetSquadSize()), X-76*S, 33*S, 18*S, Gold);
+    TextAt(FString::Printf(TEXT("得分  %06d"), GM->GetScore()), X+81*S, 33*S, 17*S, Paper);
+    const FBox2D Button = PauseRect(W,H);
+    DrawRect(Ink, Button.Min.X, Button.Min.Y, Button.GetSize().X, Button.GetSize().Y);
+    for (float Offset : {-7.f, 3.f})
+    {
+        DrawRect(Paper, Button.GetCenter().X + Offset*S, Button.GetCenter().Y - 9*S, 5*S, 18*S);
+    }
+
+    const float T = Road ? Road->GetElapsed() : 0.f;
+    if (GM->IsEndless())
+    {
+        if (AGunnerSpawner* Spawner = ResolveSpawner())
+        {
+            const int32 Number = Spawner->GetCurrentWaveIndex()+1;
+            TextAt(FString::Printf(TEXT("第 %d 波"), Number),
+                X-185*S, 66*S, (Number >= 1000 ? 12.f : 15.f)*S, Paper);
+            TextAt(FString::Printf(TEXT("剩余 %d"), Spawner->GetEnemiesLeft()),
+                X-108*S, 66*S, 14*S, Muted);
+        }
+    }
+    else if (Road)
+    {
+        AGunnerZombie* Boss = Road->GetBoss();
+        const float Progress = Boss ? Boss->GetHealthFraction() : Road->GetProgress();
+        TextAt(Boss ? TEXT("首领") : FString::Printf(TEXT("突围%d%%"), FMath::FloorToInt(Progress*100.f)),
+            X-186*S, 66*S, 14*S, Boss ? Coral : Paper);
+        DrawRect(Border, X-150*S, 64*S, 70*S, 5*S);
+        DrawRect(Boss ? Coral : Mint, X-150*S, 64*S, 70*S*Progress, 5*S);
+    }
+    const auto Type = Squad->GetWeaponType();
+    const FLinearColor Accent = Type == EGunnerWeapon::Cannon ? UpgradeColor :
+        Type == EGunnerWeapon::Laser ? FLinearColor(.05f,.84f,1.f) :
+        Type == EGunnerWeapon::Flamethrower ? FLinearColor(1.f,.31f,.06f) : Gold;
+    DrawRect(Accent, X-67*S, 55*S, 37*S, 22*S);
+    TextAt(FString::Printf(TEXT("Lv.%d"), Squad->GetWeaponLevel()), X-48*S, 66*S, 14*S, Ink);
+    TextAt(GunnerWeapon::Name(Type), X+1*S, 66*S, 15*S, Paper);
+    TextAt(FString::Printf(TEXT("威力 %d   射速 %d"), Squad->GetPower()+1, Squad->GetRapid()+1),
+        X+100*S, 66*S, 14*S, Gold);
+    if (!Road)
     {
         return;
     }
 
-    float TextWidth = 0.0f;
-    float TextHeight = 0.0f;
-    GetTextSize(Label, TextWidth, TextHeight, Font, FontScale);
-
-    const FLinearColor TextColor = bHovered
-        ? FLinearColor(1.0f, 0.95f, 0.8f, 1.0f)
-        : FLinearColor::White;
-
-    DrawText(Label, TextColor,
-        (Min.X + Max.X - TextWidth) * 0.5f,
-        (Min.Y + Max.Y - TextHeight) * 0.5f,
-        Font, FontScale);
+    FString Notice;
+    float GateProgress = -1.f;
+    FLinearColor Tint = Paper;
+    if (Road->GetMessageTime() > 0.f)
+    {
+        Notice = Road->GetMessage();
+        Tint = Road->IsWarning() ? Coral : Mint;
+    }
+    else if (!GM->IsEndless() && T > Road->BossTime - BossWarningSeconds && T < Road->BossTime)
+    {
+        Notice = TEXT("警报   巨型感染者接近");
+        Tint = Coral;
+    }
+    else if (bShowHints && !Road->GetDrops().IsEmpty() && Squad->GetWeaponType() != EGunnerWeapon::Cannon)
+    {
+        Notice = TEXT("接住紫色标记，升级全队武器");
+        Tint = UpgradeColor;
+    }
+    else if (bShowHints && GM->IsEndless() && !Road->GetRows().IsEmpty())
+    {
+        const FRouteRow& Row = Road->GetRows()[0];
+        const float PlayerX = Squad->GetActorLocation().X;
+        const FRouteSide& Side = PlayerX > 0.f ? Row.Left : Row.Right;
+        if (Side.IsGate() && Row.Covers(PlayerX) && Side.HitsToGain() > 0)
+        {
+            Notice = PlayerX > 0.f ? TEXT("左门转正") : TEXT("右门转正");
+            GateProgress = Side.GainProgress();
+            Tint = Gold;
+        }
+        else if (Row.Left.IsGate() || Row.Right.IsGate())
+        {
+            if (T < GateHintEnd || !Row.Covers(PlayerX))
+            {
+                Notice = TEXT("射击提高数字，蓝门增员，红门减员");
+            }
+        }
+        else if (T < Road->FirstSupplyTime + Road->SupplyInterval + BarrelHintDuration)
+        {
+            Notice = TEXT("打破物资桶，靠近领取强化");
+        }
+    }
+    else if (bShowHints && !GM->IsEndless() && T < GateHintEnd)
+    {
+        Notice = TEXT("左右移动选门，射击提高数字");
+    }
+    else if (bShowHints && !GM->IsEndless() && T > BarrelHintStart && T < BarrelHintStart + BarrelHintDuration)
+    {
+        Notice = TEXT("打破物资桶，靠近领取强化");
+    }
+    if (!Notice.IsEmpty())
+    {
+        const float NoticeY = H - 32*S;
+        DrawRect(FLinearColor(.008f, .02f, .045f, .88f), X-144*S, NoticeY-16*S, 288*S, 32*S);
+        if (GateProgress >= 0.f)
+        {
+            TextAt(Notice, X-96*S, NoticeY, 16*S, Paper);
+            DrawRect(Border, X-49*S, NoticeY-3*S, 130*S, 6*S);
+            DrawRect(Tint, X-49*S, NoticeY-3*S, 130*S*GateProgress, 6*S);
+            TextAt(FString::Printf(TEXT("%d%%"), FMath::FloorToInt(GateProgress*100.f)), X+111*S, NoticeY, 16*S, Tint);
+        }
+        else
+        {
+            TextAt(Notice, X, NoticeY, 16*S, Tint);
+        }
+    }
+    if (Road->GetBoostSeconds() > 0.f)
+    {
+        DrawRect(Gold, X-62*S, 88*S, 124*S, 25*S);
+        TextAt(FString::Printf(TEXT("火力爆发  %.1fs"), Road->GetBoostSeconds()), X, 100*S, 15*S, Ink);
+    }
 }
 
 #if !UE_BUILD_SHIPPING
 void AGunnerHUD::RunDebugPreview()
 {
+    static const bool bFlowTest = FParse::Param(FCommandLine::Get(), TEXT("GunnerFlowTest"));
+    if (!GIsEditor && bFlowTest)
+    {
+        RunFlowTest();
+        return;
+    }
+    static const bool bGrowthTest = FParse::Param(FCommandLine::Get(), TEXT("GunnerGrowthTest"));
+    if (!GIsEditor && bGrowthTest)
+    {
+        RunGrowthTest();
+        return;
+    }
+
     // 用真实时间而不是 DeltaSeconds：暂停期间 HUD 仍在 Tick，但世界 DeltaSeconds 可能为 0。
     // 进度放在静态变量里，重载关卡后新 HUD 实例能接着走完截图流程。
     static double PreviewStart = 0.0;
@@ -495,9 +646,99 @@ void AGunnerHUD::RunDebugPreview()
     static bool bFinished = false;
     static double WaveShotNextTime = 0.0;
 
+    if (!GIsEditor && FParse::Param(FCommandLine::Get(), TEXT("GunnerEndlessTest")))
+    {
+        auto* GM = ResolveGameMode();
+        auto* Player = ResolvePlayerFormation();
+        if (!GM || !Player || !GM->GetRoute() || bFinished)
+        {
+            return;
+        }
+        const AGunnerRoute* Road = GM->GetRoute();
+        const float Now = Road->GetElapsed();
+        static int32 Level = 0;
+        static float LevelStart = 0.f;
+        static int32 Shot = 0;
+        static bool bDrop = false;
+        static bool bSolo = false;
+        static bool bRecruited = false;
+        static bool bLateGate = false;
+        static bool bLateResult = false;
+        if (Now < .5f && Player->GetSquadSize() == 1)
+        {
+            bSolo = true;
+        }
+        if (Now < 5.f && Player->GetSquadSize() > 1 && GM->GetKills() == 0)
+        {
+            bRecruited = true;
+        }
+        if (Player->GetWeaponLevel() != Level)
+        {
+            Level = Player->GetWeaponLevel();
+            LevelStart = Now;
+            Shot = 0;
+        }
+        const auto& Rows = Road->GetRows();
+        if (!bLateGate && Road->GetEndlessGateStage() == 8 && !Rows.IsEmpty() &&
+            Rows[0].Left.IsGate() && Rows[0].Left.Value < 0 && Rows[0].Y - Road->GetPickupY() < 1650.f)
+        {
+            bLateGate = true;
+            FScreenshotRequest::RequestScreenshot(TEXT("Supply_GateLate"), false, false);
+        }
+        else if (bLateGate && !bLateResult && !Rows.IsEmpty() && Rows[0].Y - Road->GetPickupY() < 300.f)
+        {
+            bLateResult = true;
+            FScreenshotRequest::RequestScreenshot(TEXT("Supply_GateFinish"), false, false);
+        }
+        else if (!bDrop && !Road->GetDrops().IsEmpty() && Road->GetDrops()[0].Age > .7f)
+        {
+            FScreenshotRequest::RequestScreenshot(TEXT("Supply_Drop"), false, false);
+            bDrop = true;
+        }
+        else if (Shot < 8 && Now > LevelStart + (Level == 1 ? 2.f : .5f) + Shot * .12f)
+        {
+            FScreenshotRequest::RequestScreenshot(FString::Printf(TEXT("Supply_L%d_%d"), Level, Shot++), false, false);
+        }
+        if (Now > 250.f || GM->IsPlayerDefeated())
+        {
+            bFinished = true;
+            // 掉落是独立概率事件，随机一局不保证满级。
+            const bool bPass = bSolo && bRecruited && bLateGate && bLateResult && !GM->IsPlayerDefeated() && Player->GetPower() > 0;
+            UE_LOG(LogTemp, Display, TEXT("[Gunner] Endless test %s t=%.1f kills=%d level=%d power=%d rapid=%d solo=%d recruited=%d late=%d"),
+                bPass ? TEXT("passed") : TEXT("failed"), Now, GM->GetKills(), Level, Player->GetPower(), Player->GetRapid(),
+                bSolo, bRecruited, bLateGate);
+            FPlatformMisc::RequestExit(false);
+        }
+        return;
+    }
+
     const bool bPausePreview = FParse::Param(FCommandLine::Get(), TEXT("GunnerPausePreview"));
     const bool bUiShot = FParse::Param(FCommandLine::Get(), TEXT("GunnerUiShot"));
     const bool bWaveShot = FParse::Param(FCommandLine::Get(), TEXT("GunnerWaveShot"));
+
+    const bool bIdleTest = FParse::Param(FCommandLine::Get(), TEXT("GunnerIdleTest"));
+    if (!GIsEditor && (bIdleTest || FParse::Param(FCommandLine::Get(), TEXT("GunnerRouteTest"))))
+    {
+        AGunnerGameMode* GM = ResolveGameMode();
+        if (!GM || !GM->GetRoute())
+        {
+            return;
+        }
+        const float T = GM->GetRoute()->GetElapsed();
+        static constexpr float Points[] = {1.f, 2.65f, 5.35f, 7.4f, 10.4f, 13.2f, 17.7f, 21.f, 26.f, 34.f, 42.f, 51.f, 58.5f, 62.f};
+        if (!bIdleTest && PreviewStep < UE_ARRAY_COUNT(Points) && T >= Points[PreviewStep])
+        {
+            FScreenshotRequest::RequestScreenshot(FString::Printf(TEXT("RouteTest_%02d"), PreviewStep++), false, false);
+        }
+        if (!bFinished && (GM->GetGamePhase() != EGunnerGamePhase::Playing || T > 80.f))
+        {
+            bFinished = true;
+            FScreenshotRequest::RequestScreenshot(bIdleTest ? TEXT("RouteTest_Idle") : TEXT("RouteTest_Result"), false, false);
+            FTimerHandle End;
+            GetWorldTimerManager().SetTimer(End, []() { FPlatformMisc::RequestExit(false); }, .6f, false);
+        }
+        return;
+    }
 
     if ((!bPausePreview && !bUiShot && !bWaveShot) || bFinished)
     {

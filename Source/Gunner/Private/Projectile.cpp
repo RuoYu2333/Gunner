@@ -1,5 +1,8 @@
 #include "Projectile.h"
 #include "GunnerZombie.h"
+#include "GunnerGameMode.h"
+#include "GunnerRoute.h"
+#include "GunnerTracerComponent.h"
 #include "Engine/World.h"
 
 #include "Components/SphereComponent.h"
@@ -66,8 +69,17 @@ AProjectile::AProjectile()
 void AProjectile::BeginPlay()
 {
     Super::BeginPlay();
+    ProjectileMesh->SetCastShadow(false);
     PreviousLocation = GetActorLocation();
     AddTickPrerequisiteComponent(ProjectileMovement);
+}
+
+void AProjectile::ConfigurePellet(float Angle, UGunnerTracerComponent* Tracers)
+{
+    PelletEffects = Tracers;
+    ProjectileMovement->Velocity = ProjectileMovement->Velocity.RotateAngleAxis(Angle, FVector::UpVector);
+    SetActorRotation(ProjectileMovement->Velocity.Rotation());
+    ProjectileMesh->SetRelativeScale3D(ProjectileMesh->GetRelativeScale3D() * FVector(0.68, 0.88, 0.88));
 }
 
 void AProjectile::Tick(float DeltaTime)
@@ -75,20 +87,44 @@ void AProjectile::Tick(float DeltaTime)
     Super::Tick(DeltaTime);
 
     const FVector Location = GetActorLocation();
+    const AGunnerGameMode* GM = GetWorld()->GetAuthGameMode<AGunnerGameMode>();
+    if (GM && GM->GetGamePhase() != EGunnerGamePhase::Playing)
+    {
+        Destroy();
+        return;
+    }
     TArray<FHitResult> Hits;
     const FCollisionQueryParams QueryParams(SCENE_QUERY_STAT(ProjectileZombieSweep), false, this);
     GetWorld()->SweepMultiByObjectType(
         Hits, PreviousLocation, Location, FQuat::Identity,
         FCollisionObjectQueryParams(ECC_Pawn),
         FCollisionShape::MakeSphere(CollisionComponent->GetScaledSphereRadius()), QueryParams);
+    AGunnerZombie* Nearest = nullptr;
+    float StopTime = 1.f;
     for (const FHitResult& Hit : Hits)
     {
-        if (AGunnerZombie* Zombie = Cast<AGunnerZombie>(Hit.GetActor()))
+        AGunnerZombie* Zombie = Cast<AGunnerZombie>(Hit.GetActor());
+        if (Zombie && Zombie->IsAliveZombie() && Hit.Time <= StopTime)
         {
-            Zombie->ReceiveProjectileDamage(Damage);
-            Destroy();
-            return;
+            Nearest = Zombie;
+            StopTime = Hit.Time;
         }
+    }
+    if (GM && GM->GetRoute() &&
+        GM->GetRoute()->TryHit(PreviousLocation, FMath::Lerp(PreviousLocation, Location, StopTime)))
+    {
+        Destroy();
+        return;
+    }
+    if (Nearest)
+    {
+        Nearest->ReceiveProjectileDamage(Damage);
+        Destroy();
+        return;
+    }
+    if (auto* Effects = PelletEffects.Get())
+    {
+        Effects->PelletTrail(Location, ProjectileMovement->Velocity.GetSafeNormal());
     }
     PreviousLocation = Location;
 
